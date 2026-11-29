@@ -169,8 +169,48 @@ pub extern "C" fn sql_audit_verify(out_head: *mut u8, head_len: i64,
 }
 
 #[no_mangle]
+pub extern "C" fn sql_audit_verify_conn(out_head: *mut u8, head_len: i64,
+                                        window_start: *mut i64, disk_total: *mut i64) -> i64 {
+    if let Some(eng) = ENGINE.get() {
+        let head_buf = if !out_head.is_null() && head_len > 0 {
+            Some(unsafe { std::slice::from_raw_parts_mut(out_head, head_len as usize) })
+        } else { None };
+        let ws = if !window_start.is_null() { Some(unsafe { &mut *window_start }) } else { None };
+        let dt = if !disk_total.is_null() { Some(unsafe { &mut *disk_total }) } else { None };
+        eng.verify_chain_conn(head_buf, ws, dt)
+    } else { -2 }
+}
+
+#[no_mangle]
+pub extern "C" fn sql_audit_set_conn_retention_files(count: i64) {
+    if count >= 0 {
+        if let Some(eng) = ENGINE.get() { eng.set_conn_retention_files(count as usize); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sql_audit_set_conn_retention_policy(halt: i32) {
+    if let Some(eng) = ENGINE.get() { eng.set_conn_retention_policy(halt != 0); }
+}
+
+#[no_mangle]
 pub extern "C" fn sql_audit_get_record_count() -> i64 {
     if let Some(eng) = ENGINE.get() { eng.record_count() } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn sql_audit_get_conn_series_records() -> i64 {
+    if let Some(eng) = ENGINE.get() { eng.conn_series_records() } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn sql_audit_get_conn_file_count() -> i64 {
+    if let Some(eng) = ENGINE.get() { eng.conn_file_count() } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn sql_audit_get_conn_halted() -> i32 {
+    if let Some(eng) = ENGINE.get() { if eng.conn_is_halted() { 1 } else { 0 } } else { 0 }
 }
 
 #[no_mangle]

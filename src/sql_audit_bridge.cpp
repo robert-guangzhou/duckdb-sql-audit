@@ -154,11 +154,16 @@ extern "C" int32_t sql_audit_bridge_publish(
     if (count <= 0) return 0;
     if (timeout_sec == 0) timeout_sec = BRIDGE_DEFAULT_TIMEOUT_SEC;
 
+    // Whole-body guard: ANY exception (including Connection construction /
+    // a database mid-teardown) is converted to an error return — a foreign
+    // exception crossing this C boundary into Rust aborts the process.
+    int32_t total_published = 0;
+    try {
+
     BridgeGuard guard;
     string subj = bridge_escape(subject ? subject : "");
     string secret = bridge_escape(secret_name ? secret_name : "");
     string confirm_lit = confirm ? "true" : "false";
-    int32_t total_published = 0;
 
     // Attempt 2 happens only when a publish failed because the bound
     // connection's catalog lacks nats_rw_publish_batch AND a newer database
@@ -260,13 +265,11 @@ extern "C" int32_t sql_audit_bridge_publish(
         }
         watchdog.join();
         if (rc != 0) {
-            // Retry once on a fresh binding only when the failure is a
-            // missing nats_rw function AND a newer database exists.
-            string err(err_buf ? err_buf : "");
-            if (attempt == 0
-                && err.find("nats_rw_publish_batch") != string::npos
-                && err.find("does not exist") != string::npos
-                && g_bridge_db != g_bridge_con_db) {
+            // Self-heal: when a NEWER database has been loaded in this
+            // process, the bound connection may be poisoned (its owning
+            // session closed — internals throw bad_weak_ptr) or lack the
+            // function. Rebind once to the current database and retry.
+            if (attempt == 0 && g_bridge_db != g_bridge_con_db) {
                 RebindBridgeConnection();
                 total_published = 0;
                 rebind_retry = true;
@@ -282,6 +285,14 @@ extern "C" int32_t sql_audit_bridge_publish(
     break; // success — leave the attempt loop
     } // attempt loop
 
+    } catch (const std::exception &e) {
+        snprintf(err_buf, err_len, "bridge outer exception: %s", e.what());
+        return -1;
+    } catch (...) {
+        snprintf(err_buf, err_len, "bridge outer exception: unknown");
+        return -1;
+    }
+
     return total_published;
 }
 
@@ -290,27 +301,19 @@ extern "C" int32_t sql_audit_bridge_publish(
 // ============================================================
 
 extern "C" int32_t sql_audit_bridge_probe_function() {
+    // NO SQL here: probing via a query on a poisoned connection (owning
+    // session closed) hangs without a watchdog and froze the consumer for
+    // good (proven: G13 stall). The honest signal we can give cheaply is
+    // "a bridge connection bound to the CURRENT database exists"; actual
+    // availability is proven by the next publish (which self-heals by
+    // rebinding when the database changed).
     if (!g_bridge_db) return -1;
-    try {
-        BridgeGuard guard;
-        std::lock_guard<std::mutex> lock(g_bridge_con_mu);
-        if (g_bridge_rebind_pending.exchange(false)
-            && g_bridge_con && g_bridge_db != g_bridge_con_db) {
-            RebindBridgeConnection();
-        }
-        Connection &con = BridgeConnection();
-        auto result = con.Query(
-            "SELECT count(*) FROM duckdb_functions() "
-            "WHERE function_name = 'nats_rw_publish_batch'");
-        if (result->HasError()) return -1;
-        auto chunk = result->Fetch();
-        if (chunk && chunk->size() > 0) {
-            return chunk->GetValue(0, 0).GetValue<int64_t>() > 0 ? 0 : -1;
-        }
-        return -1;
-    } catch (...) {
-        return -1;
+    std::lock_guard<std::mutex> lock(g_bridge_con_mu);
+    if (g_bridge_rebind_pending.exchange(false)
+        && g_bridge_con && g_bridge_db != g_bridge_con_db) {
+        RebindBridgeConnection();
     }
+    return (g_bridge_con && g_bridge_con_db == g_bridge_db) ? 0 : -1;
 }
 
 // ============================================================

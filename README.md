@@ -3,42 +3,58 @@
 Full-statement SQL auditing for DuckDB 2.0 — a loadable extension with a
 Rust core: tamper-evident hash-chained local records + NATS publishing
 (via the [nats_rw](https://github.com/robert-guangzhou/duckdb-nats-rw)
-extension), with quack-server client attribution (connection records +
-per-statement `conn_id` correlation).
+extension), with quack-server client attribution.
+
+Records are split into two independently-retained series:
+
+- **S-series** (STMT/SYS): every parsed statement plus hook/rechain system
+  events → `audit-*.jsonl`, NATS subject `<subject>`,
+  anchors on `<subject>.anchor`.
+- **C-series** (CONN): connection open/reject events → `conn-*.jsonl`,
+  NATS subject `<subject>.conn`, anchors on `<subject>.conn.anchor`.
+
+Both series are sealed with the same chain key but keep **separate
+prev_hash chains**; a single **global seq** is shared across them, so a
+CONN record's seq locates it on the overall timeline (per-series gaps are
+by design; verify enforces per-series monotonicity + chain linkage).
+Statements are correlated to their connection only by `conn_id`.
 
 ## What it does
 
-- **Captures every statement** (DDL/DML/SELECT/SET/TX/EXPLAIN/PRAGMA) via the
-  `parser_override` hook — pass-through, zero semantic change, no recursion.
-- **Hash chain**: every record (STMT/CONN/SYS) is a link —
+- **Captures every statement** (DDL/DML/SELECT/SET/TX/EXPLAIN/PRAGMA) via
+  the `parser_override` hook — pass-through, zero semantic change, no
+  recursion (the bridge's own SQL runs under a thread-local guard).
+- **Hash chains** (one per series): every record is a link —
   `entry_hmac = HMAC-SHA256(key, seq|ts|type|principal|verdict|hash_field|prev_hash)`.
-  `sql_audit_verify()` walks the chain and reports the first bad seq;
+  `sql_audit_verify()` walks each chain and reports the first bad seq;
   splicing (delete-a-record + rewire `prev_hash`) is detected because
-  `prev_hash` is inside the HMAC.
-- **Connection records** (independent C-series, joined to statements only by
-  `conn_id`): open/reject event, verdict, token fingerprint (sha256 of the
-  client credential), authoritative rejection reason (via quack_oauth's
-  audit log), self-reported `sub` (256-byte cap + full hash) and `azp`.
-- **Local sink**: append-only JSONL, size-based rotation, retention
-  (`prune`/`halt`), disk watermark guard, 0700/0600 permissions, torn-tail
-  recovery on reopen.
-- **NATS publishing via nats_rw** (v2.0): `local`/`nats`/`both`/`off` modes.
-  Publishes through the [nats_rw](https://github.com/robert-guangzhou/duckdb-nats-rw)
-  extension (TLS/mTLS, connection pooling, mature async-nats client).
-Degraded mode: when NATS is unavailable, audit records automatically fall
-back to local files (no silent data loss); retries every 30s and recovers
-automatically. Periodic chain-head anchors on `<subject>.anchor`. Records
-larger than the server's max_payload (default 1 MiB) are transparently
-segmented into `SQLASEG1` binary frames — `tools/sql_audit_sub.py`
-reassembles them.
-- **Multi-process safe**: writers take a per-directory flock and rebase onto
-  the disk tail — concurrent sessions on one audit dir keep the chain linear.
+  `prev_hash` is inside the HMAC. Retention-pruned histories verify with
+  retained-window semantics (`window_start_seq` exposes the head gap).
+- **Connection records**: open/reject event, verdict, token fingerprint
+  (sha256 of the client credential), authoritative rejection reason (via
+  quack_oauth's audit log), self-reported `sub` (256-byte cap + full
+  hash) and `azp`.
+- **Local sinks**: append-only JSONL, size-based rotation, per-series
+  retention (`prune`/`halt`), disk watermark guard, 0700/0600 permissions
+  (POSIX), torn-tail recovery on reopen. Pruning one series never breaks
+  the other's chain.
+- **NATS publishing** via nats_rw (TLS/mTLS, connection pooling,
+  async-nats): `local`/`nats`/`both`/`off` modes. Degraded mode: when
+  NATS is unavailable, records automatically fall back to local files (no
+  silent data loss) with 30s retry + automatic rebinding recovery.
+  Records larger than the server's max_payload (default 1 MiB) are
+  transparently segmented into `SQLASEG1` binary frames —
+  `tools/sql_audit_sub.py` reassembles them.
+- **Multi-process safe**: writers take a per-directory flock and rebase
+  onto the disk tail (per series) — concurrent sessions on one audit dir
+  keep both chains linear.
 - **quack integration**: takes over `quack_authentication_function` /
   `quack_authorization_function` at LOAD (previous functions become
-  delegates with faithful semantics — authn deny / authz rewrite / errors
-  propagate). Auto-rechain: if the hooks are overwritten (e.g. following the
-  quack_oauth README), the next health poll re-takes them, adopts the new
+  delegates with faithful semantics). Auto-rechain: if the hooks are
+  overwritten, the next health poll re-takes them, adopts the new
   function as delegate and writes a `rehook` SYS event into the chain.
+- **Chain key**: by default inside the audit dir; can be externalized
+  (`sql_audit_key_file`) to a different mount or vault export.
 
 ## Build
 
@@ -61,9 +77,10 @@ SET allow_unsigned_extensions=true;
 LOAD '/path/to/sql_audit.duckdb_extension';
 -- STRICT parser mode + quack hook takeover happen automatically at LOAD.
 
-SELECT * FROM sql_audit_health();   -- counters, hook state, delegates
-SELECT * FROM sql_audit_verify();   -- chain check: ok, first_bad_seq,
-                                    -- total, chain_head, window_start_seq
+SELECT * FROM sql_audit_health();   -- counters per series, hook state
+SELECT * FROM sql_audit_verify();   -- per-chain check: s_ok/s_first_bad/
+                                    -- s_total/s_head/s_window_start and
+                                    -- the c_* twins for the CONN chain
 SELECT sql_audit_rehook();          -- manual hook recovery
 ```
 
@@ -71,20 +88,22 @@ SELECT sql_audit_rehook();          -- manual hook recovery
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `sql_audit_path` | `~/.duckdb/sql_audit` | audit directory (JSONL + chain key) |
-| `sql_audit_key_file` | *(empty)* | externalized chain key (different mount/vault); runtime rotation not supported |
-| `sql_audit_max_file_mb` | 64 | rotation size |
-| `sql_audit_retention_files` | 32 | max audit files |
-| `sql_audit_retention_policy` | `prune` | `prune` (delete oldest) or `halt` (stop writing, SQL continues) |
-| `sql_audit_disk_free_pct` | 5 | stop writing when disk free % drops below this (0 = disabled; releases halt when set to 0) |
+| `sql_audit_path` | `~/.duckdb/sql_audit` | audit directory (both series' files + chain key) |
+| `sql_audit_key_file` | *(empty)* | externalized chain key (different mount/vault) |
+| `sql_audit_max_file_mb` | 64 | rotation size (both series) |
+| `sql_audit_retention_files` | 32 | max `audit-*` files (S-series) |
+| `sql_audit_retention_policy` | `prune` | S-series: `prune` or `halt` |
+| `sql_audit_conn_retention_files` | 32 | max `conn-*` files (C-series, independent) |
+| `sql_audit_conn_retention_policy` | `prune` | C-series: `prune` or `halt` (independent) |
+| `sql_audit_disk_free_pct` | 5 | stop writing below this free % (0 = disabled) |
 | `sql_audit_mode` | `local` | `local` / `nats` / `both` / `off` |
-| `sql_audit_nats_subject` | `sqlaudit` | record subject; anchors on `<subject>.anchor` |
+| `sql_audit_nats_subject` | `sqlaudit` | S-series subject; CONN on `<subject>.conn`, anchors on `.anchor` / `.conn.anchor` |
 | `sql_audit_nats_secret_name` | *(empty)* | name of a `nats_rw` SECRET with credentials |
-| `sql_audit_nats_rw_path` | *(empty)* | explicit path to the `nats_rw` extension binary the bridge LOADs on its own connection (empty = bare `LOAD nats_rw` via the extension directory) |
-| `sql_audit_nats_confirm` | false | PING/PONG ack per publish (via nats_rw's confirm param) |
+| `sql_audit_nats_rw_path` | *(empty)* | explicit path to the nats_rw binary the bridge LOADs on its own connection (empty = bare `LOAD nats_rw` via the extension directory) |
+| `sql_audit_nats_confirm` | false | PING/PONG ack per publish |
 | `sql_audit_auto_hook` | true | auto re-take quack hooks when overwritten |
 
-### NATS publishing via nats_rw (v2.0)
+### NATS publishing
 
 ```sql
 -- 1. Install and load nats_rw
@@ -104,65 +123,61 @@ LOAD sql_audit;
 SET sql_audit_nats_secret_name = 'my_nats';
 SET sql_audit_mode = 'both';
 
--- 4. Execute statements — audit records publish via nats_rw
+-- 4. Execute statements — records publish to <subject> (STMT/SYS)
+--    and <subject>.conn (CONN) via nats_rw
 SELECT 1;
 ```
 
-### Migration from v1.x
+### Record schema (v6)
 
-| v1.x | v2.0 |
-|---|---|
-| `CREATE SECRET (TYPE sql_audit_nats, ...)` | `CREATE SECRET (TYPE nats_rw, ...)` |
-| `SET sql_audit_nats_url = '...'` | *(removed — URL lives in the nats_rw secret)* |
-| `SET sql_audit_nats_secret_name = '...'` | *(unchanged — now points to a nats_rw secret)* |
-| Hand-written raw TCP client | nats_rw extension (TLS, pooling, async-nats) |
-| mode=nats publish failure → silent data loss | Degraded mode: local fallback + 30s retry |
-
-### Record schema (v5)
-
-Common chain header `E`-series on every record: `seq, schema_ver(=5), ts_ms,
+Common chain header on every record: `seq, schema_ver(=6), ts_ms,
 record_type(STMT|CONN|SYS), prev_hash, entry_hmac, principal, verdict`.
-Payloads: STMT → `query_sha256/query_len/query` (+`conn_id` when attributed);
-CONN → `conn_id, event, verdict, token_fp, reason, sub, sub_truncated,
-sub_sha256, azp`; SYS → `event_type, detail, detail_sha256`.
+Payloads: STMT → `query_sha256/query_len/query` (+`conn_id` when
+attributed); CONN → `conn_id, event, verdict, token_fp, reason, sub,
+sub_truncated, sub_sha256, azp`; SYS → `event_type, detail, detail_sha256`.
 
 ## tools/sql_audit_sub.py
 
-Subscriber-side companion: subscribes to records + anchors, reassembles
-`SQLASEG1` segments (5s incompleteness reporting), optionally re-verifies
-every record HMAC (`--keyfile`), and `--reconcile <audit_dir>` compares the
-highest seq received vs on disk — cross-end detection of tail loss that a
-writer cannot see locally (power-loss torn writes).
+Subscriber-side companion: subscribes to both series' record and anchor
+subjects, reassembles `SQLASEG1` segments (5s incompleteness reporting,
+per-series reassembly), optionally re-verifies every record HMAC
+(`--keyfile`) against either chain, and `--reconcile <audit_dir>` reports
+per-series tail loss (records on disk above the highest received seq).
 
 ## Tests
 
-- `tests/comprehensive_final.py` — 65 cases: capture/regression, chain
-  attacks (field tamper / key swap / splice), rotation & retention, halt
-  rollback, NATS modes & outage cooldown, attribution, ACL/gatekeeper/
-  quack co-existence, auto-rechain, multi-process (sequential + concurrent),
-  crash/oversize, subscriber e2e, LOW-fix regressions.
-- `tests/p4_integration.py` — 26 cases + 7 documented skips against a real
-  Keycloak realm: oauth delegation semantics, rechain per the quack_oauth
-  README, acl order matrix, gatekeeper co-load, full-stack scenarios,
-  C-series field assertions (authoritative reasons, sub cap).
+- `tests/comprehensive_final.py` — 75 cases: capture/regression, chain
+  attacks (field tamper / key swap / splice, per series), rotation &
+  retention (per series + independence), halt rollback & isolation,
+  NATS modes & outage cooldown, attribution, ACL/gatekeeper/quack
+  co-existence, auto-rechain, multi-process, crash/oversize, subscriber
+  e2e, C-series split (routing, dual topic, independent retention, halt
+  isolation, dual anchors, oversize CONN segmentation), parallel-series
+  linearity.
+- `tests/manual_verify_v201.py` — 11 standalone end-to-end cases for
+  independent verification (incl. MV-10 C-series split).
+- `tests/p4_integration.py` — 26 cases + 7 documented skips against a
+  real Keycloak realm (requires the realm container).
 
 ## Known boundaries (documented, by design)
 
-- A root attacker who can read the chain key can recompute the whole chain —
+- A root attacker who can read the chain key can recompute either chain —
   mitigate by externalizing the key (`sql_audit_key_file`) and relying on
   NATS anchors as cross-end evidence.
-- A power-loss-torn **last** record is not locally detectable (seq reuse is
-  legitimate healing); cross-end detection via `--reconcile`.
+- A power-loss-torn **last** record is not locally detectable; cross-end
+  detection via `--reconcile`.
 - NATS PUB is fire-and-forget unless `sql_audit_nats_confirm=true`.
 - Truncated `sub` values cannot be hash-reverified (original text is not
   stored); the stored prefix is byte-budgeted to ≤256B.
 - C08–C12 (server_uri / client ip / host / version / platform) require
   upstream quack callback changes; recorded as null today.
-- **Windows**: 0700/0600 permission bits are not enforced (the filesystem
-  ignores POSIX modes; files are world-readable — use NTFS ACLs outside
-  DuckDB if required). Key generation uses BCryptGenRandom.
-- **One audit engine per process**: `sql_audit` keeps a process-global
-  engine (chain, path, mode). Multiple DuckDB databases in one process
-  share it; the bridge binds to the database of the last
-  `SET sql_audit_nats_secret_name` (secrets and `LOAD`s are per-database
-  in DuckDB 2.0). One database per process is the recommended deployment.
+- **Windows**: 0700/0600 permission bits are not enforced (use NTFS ACLs
+  outside DuckDB if required). Key generation uses BCryptGenRandom.
+- **One audit engine per process**: chain/path/mode state is
+  process-global; the NATS bridge binds to the database of the last
+  `SET sql_audit_nats_secret_name` and self-heals (rebounds) when a newer
+  database is loaded after the owning session closed. One database per
+  process is the recommended deployment.
+- The shared global seq means a fresh audit dir legitimately starts at an
+  offset above 1 (the counter adopts the previous tail); per-series seq
+  gaps are by design and verify checks monotonicity + linkage.

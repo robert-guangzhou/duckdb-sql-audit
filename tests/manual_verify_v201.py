@@ -356,6 +356,43 @@ if IS_WIN:
 else:
     verdict("9-perms", dmode == "700" and fmode == "600", "dir=%s file=%s" % (dmode, fmode))
 
+# --- M10 C-series split（CONN -> conn-*.jsonl + <subject>.conn）-----
+D10 = ROOT + "/m10"
+c = fresh()
+c.execute("SET GLOBAL sql_audit_path='%s'" % D10)
+nats_on(c, NATS_URL)
+c.execute("SET GLOBAL sql_audit_nats_subject='mv10.e2e'")
+c.execute("SET GLOBAL sql_audit_mode='both'")
+sub_main = Sub("mv10.e2e")
+sub_conn = Sub("mv10.e2e.conn")
+time.sleep(0.3)
+c.execute("SELECT sql_audit_authn_chain('m10c', 'tok', 'v')").fetchone()
+c.execute("SELECT 10")
+time.sleep(2.5)
+msgs_main = sub_main.recv(4.0)
+msgs_conn = sub_conn.recv(4.0)
+drain(c)
+v10 = c.execute("SELECT * FROM sql_audit_verify()").fetchone()
+c.close(); sub_main.close(); sub_conn.close()
+crecs = [json.loads(m) for m in msgs_conn if m[:1] == b"{"]
+conn_local = [r for r in records(D10) if r.get("record_type") == "CONN"]
+audit_has_conn = any(r.get("record_type") == "CONN" for r in records(D10)
+                     if True)  # records() reads all prefixes; split by file:
+conn_files = [f for f in os.listdir(D10) if f.startswith("conn-")]
+audit_conns = 0
+for f in os.listdir(D10):
+    if f.startswith("audit-") and f.endswith(".jsonl"):
+        for line in open(os.path.join(D10, f), encoding="utf-8"):
+            if '"record_type":"CONN"' in line or '"record_type": "CONN"' in line:
+                audit_conns += 1
+crossed = [m for m in msgs_main if b'"record_type":"CONN"' in m or b'"record_type": "CONN"' in m]
+hmac_ok = bool(crecs) and bool(conn_local) and crecs[0].get("entry_hmac") == conn_local[0].get("entry_hmac")
+ok10 = (len(conn_files) >= 1 and audit_conns == 0 and len(crossed) == 0
+        and hmac_ok and v10[0] == True and v10[5] == True)
+verdict("10-cseries-split", ok10,
+        "conn-files=%d audit-CONNs=%d crossed=%d hmac=%s s_ok=%s c_ok=%s" % (
+            len(conn_files), audit_conns, len(crossed), hmac_ok, v10[0], v10[5]))
+
 # --- summary -------------------------------------------------------
 p = sum(1 for v in R.values() if v)
 f = sum(1 for v in R.values() if not v)

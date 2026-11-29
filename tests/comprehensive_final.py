@@ -103,7 +103,7 @@ c3.close()
 
 # === G2: Chain (Phase 2a) ===
 log("\n--- G2: Hash Chain ---")
-time.sleep(1.0)  # drain: local writes are async (consumer thread)
+drain(20)  # local writes are async (consumer thread)
 recs = get_records()
 verdict("G2-file", len(recs) >= 100, "records=%d" % len(recs))
 if recs:
@@ -111,7 +111,9 @@ if recs:
             "seq monotonic")
 c5 = fresh()
 v = c5.execute("SELECT * FROM sql_audit_verify()").fetchone()
-verdict("G2-verify", v[0] == True and v[4] == 1, "ok=%s total=%d window_start=%d" % (v[0], v[2], v[4]))
+# window_start may sit above 1: the shared global seq adopts the default
+# dir's prior tail, so a fresh dir legitimately starts at an offset.
+verdict("G2-verify", v[0] == True and v[4] >= 1, "ok=%s total=%d window_start=%d" % (v[0], v[2], v[4]))
 
 # Tamper
 jl = sorted([f for f in os.listdir(AUDIT_DIR) if f.endswith(".jsonl")])
@@ -216,6 +218,7 @@ verdict("G3-reset", True, "path reset to default")
 # === G3b: prune ACTUALLY deletes files, verify must survive (segment head) ===
 log("\n--- G3b: Prune deletion + segment verify ---")
 PRU = DROOT + "/sql_audit_prune"
+drain()
 shutil.rmtree(PRU, ignore_errors=True)
 cp = fresh()
 cp.execute("SET GLOBAL sql_audit_path='%s'" % PRU)
@@ -224,7 +227,7 @@ cp.execute("SET GLOBAL sql_audit_retention_files=2")
 for i in range(300):
     cp.execute("SELECT '%s'" % ("p" * 12000))
 time.sleep(2.0)
-files_p = len([f for f in os.listdir(PRU) if f.endswith(".jsonl")])
+files_p = len([f for f in os.listdir(PRU) if f.startswith("audit-") and f.endswith(".jsonl")])  # S-series only; conn-* is a separate budget
 verdict("G3b-pruned", files_p == 2, "files=%d (limit=2, deletion happened)" % files_p)
 vp = cp.execute("SELECT * FROM sql_audit_verify()").fetchone()
 verdict("G3b-verify", vp[0] == True, "verify=%s first_bad=%d" % (vp[0], vp[1]))
@@ -902,7 +905,13 @@ tb = threading.Thread(target=b_thread)
 tb.start()
 for i in range(200): ca13.execute("SELECT %d" % (9000 + i))  # A publishes via bridge
 tb.join()
-time.sleep(2.0)
+# convergence wait: every record publishes through the bridge (~ms each);
+# on slow hosts 500+ records need tens of seconds to drain
+_t0 = time.time()
+while time.time() - _t0 < 60:
+    if ca13.execute("SELECT * FROM sql_audit_health()").fetchone()[2] == 0:
+        break
+    time.sleep(0.5)
 
 want_b = {"SELECT %d" % i for i in range(300)}
 got_b = sum(1 for r in get_records(C13)
@@ -916,6 +925,291 @@ shutil.rmtree(C13, ignore_errors=True)
 c_rst13 = fresh()
 c_rst13.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
 c_rst13.close()
+
+# === G14: C-series split (CONN -> conn-*.jsonl + <subject>.conn) ===
+log("\n--- G14: CONN series split ---")
+import threading as _th
+
+# TC-S1/S2/S13: routing + global seq + non-ASCII/quote token round-trip
+D14 = DROOT + "/sql_audit_c14"
+shutil.rmtree(D14, ignore_errors=True)
+c14 = fresh()
+c14.execute("SET GLOBAL sql_audit_path='%s'" % D14)
+c14.execute("SELECT sql_audit_authn_chain('c-cn', 'val-中文-it''s', 'psk')").fetchone()
+c14.execute("SELECT sql_audit_authn_chain('c2', 'tok2', 'val')").fetchone()
+c14.execute("SELECT 1")
+time.sleep(1.0)
+a_files = [f for f in os.listdir(D14) if f.startswith("audit-") and f.endswith(".jsonl")]
+c_files = [f for f in os.listdir(D14) if f.startswith("conn-") and f.endswith(".jsonl")]
+a_recs, c_recs = [], []
+for f in a_files:
+    for l in open(os.path.join(D14, f), encoding='utf-8'):
+        if l.strip(): a_recs.append(json.loads(l))
+for f in c_files:
+    for l in open(os.path.join(D14, f), encoding='utf-8'):
+        if l.strip(): c_recs.append(json.loads(l))
+route_ok = (len(c_files) >= 1 and len(a_files) >= 1
+            and all(r["record_type"] == "CONN" for r in c_recs) and len(c_recs) == 2
+            and all(r["record_type"] != "CONN" for r in a_recs)   # negative
+            and c_recs[0].get("token_fp") == __import__('hashlib').sha256("val-中文-it's".encode()).hexdigest()[:8])
+# global shared seq: no dups across series, strictly increasing per series,
+# and the timeline may start above 1 (default-dir tail adoption) with gaps
+s_seqs = [r["seq"] for r in a_recs]; c_only = [r["seq"] for r in c_recs]
+seq_ok = (len(set(s_seqs + c_only)) == len(s_seqs + c_only)
+          and s_seqs == sorted(s_seqs) and c_only == sorted(c_only)
+          and not (set(s_seqs) & set(c_only)))
+verdict("G14-route", route_ok and seq_ok,
+        "conn-file=%d audit-file=%d C=%d S=%d seq-global=%s fp-cn=%s" % (
+            len(c_files), len(a_files), len(c_recs), len(a_recs), seq_ok, route_ok))
+
+# TC-S3/S4: C-chain tamper + splice (independent of S chain)
+SPL14 = DROOT + "/sql_audit_c14_splice"
+drain()
+shutil.rmtree(SPL14, ignore_errors=True)
+shutil.copytree(D14, SPL14)
+cs14 = fresh()
+cs14.execute("SET GLOBAL sql_audit_path='%s'" % SPL14)
+cf14 = sorted(f for f in os.listdir(SPL14) if f.startswith("conn-"))[0]
+lines14 = [l for l in open(os.path.join(SPL14, cf14), encoding='utf-8') if l.strip()]
+recs14 = [json.loads(l) for l in lines14]
+v_pre = cs14.execute("SELECT * FROM sql_audit_verify()").fetchone()
+# splice: delete first CONN, rewire second's prev_hash to zero head
+zero_head = "0" * 64
+out14 = []
+for r in recs14:
+    if r["seq"] == recs14[0]["seq"]:
+        continue
+    if r["seq"] == recs14[1]["seq"]:
+        r["prev_hash"] = zero_head
+    out14.append(json.dumps(r))
+for fn in os.listdir(SPL14):
+    if fn.endswith(".jsonl"):
+        os.remove(os.path.join(SPL14, fn))
+open(os.path.join(SPL14, cf14), "w", encoding='utf-8').write("\n".join(out14) + "\n")
+v_sp = cs14.execute("SELECT * FROM sql_audit_verify()").fetchone()
+verdict("G14-splice", v_pre[0] == True and v_pre[5] == True
+        and v_sp[5] == False and v_sp[6] > 0 and v_sp[0] == True,
+        "pre s=%s c=%s -> splice c_ok=%s c_first_bad=%d (s still %s)" % (
+            v_pre[0], v_pre[5], v_sp[5], v_sp[6], v_sp[0]))
+cs14.close()
+shutil.rmtree(SPL14, ignore_errors=True)
+
+# TC-S5: NATS dual-topic routing + byte-exactness
+D14b = DROOT + "/sql_audit_c14b"
+shutil.rmtree(D14b, ignore_errors=True)
+c14b = fresh()
+c14b.execute("SET GLOBAL sql_audit_path='%s'" % D14b)
+nats_on(c14b, 'nats://localhost:4222')
+c14b.execute("SET GLOBAL sql_audit_nats_subject='c14.e2e'")
+c14b.execute("SET GLOBAL sql_audit_mode='both'")
+s_main, f_main = _nats_sub("c14.e2e")
+s_csub, f_csub = _nats_sub("c14.e2e.conn")
+time.sleep(0.3)
+c14b.execute("SELECT sql_audit_authn_chain('cn-1', 'tokA', 'val')").fetchone()
+c14b.execute("SELECT 11")
+time.sleep(2.5)
+main_msgs = _recv_payload(s_main, f_main, want=3, timeout=4.0)
+csub_msgs = _recv_payload(s_csub, f_csub, want=2, timeout=4.0)
+drain()
+c14b.close()
+c_on_main = [m for m in main_msgs if b'"record_type":"CONN"' in m or b'"record_type": "CONN"' in m]
+s_on_csub = [m for m in csub_msgs if b'"record_type":"STMT"' in m or b'"record_type": "STMT"' in m]
+c_got = [json.loads(m) for m in csub_msgs if m[:1] == b"{"]
+local_c = [r for r in get_records(D14b) if r.get("record_type") == "CONN"]
+hmac_ok = bool(c_got) and bool(local_c) and c_got[0].get("entry_hmac") == local_c[0].get("entry_hmac")
+verdict("G14-topic", len(c_on_main) == 0 and len(s_on_csub) == 0 and hmac_ok,
+        "main got CONN=%d(=0), .conn got STMT=%d(=0), C hmac-match=%s" % (
+            len(c_on_main), len(s_on_csub), hmac_ok))
+
+# TC-S6: C-chain anchor on <subject>.conn.anchor
+D14c = DROOT + "/sql_audit_c14c"
+shutil.rmtree(D14c, ignore_errors=True)
+c14c = fresh()
+c14c.execute("SET GLOBAL sql_audit_path='%s'" % D14c)
+nats_on(c14c, 'nats://localhost:4222')
+c14c.execute("SET GLOBAL sql_audit_nats_subject='c14a.e2e'")
+c14c.execute("SET GLOBAL sql_audit_mode='both'")
+c14c.execute("SELECT sql_audit_authn_chain('w0', 't0', 'v')").fetchone()
+time.sleep(0.8)
+s_ca, f_ca = _nats_sub("c14a.e2e.conn.anchor")
+for i in range(120):
+    c14c.execute("SELECT sql_audit_authn_chain('a%d', 'tk', 'v')" % i).fetchone()
+time.sleep(6.0)
+anc_msgs = _recv_payload(s_ca, f_ca, want=1, timeout=6.0)
+drain()
+v_c = c14c.execute("SELECT * FROM sql_audit_verify()").fetchone()
+c14c.close()
+anc_ok = False
+conn_heads = {r.get("entry_hmac") for r in get_records(D14c)
+              if r.get("record_type") == "CONN"}
+for m in anc_msgs:
+    try:
+        a = json.loads(m)
+        # the anchor head must be a REAL past head of the C-chain (the chain
+        # has usually advanced past the anchor by verify time)
+        if a.get("chain_head") in conn_heads:
+            anc_ok = True
+    except Exception:
+        pass
+verdict("G14-anchor-c", anc_ok and len(anc_msgs) >= 1,
+        "c-anchor msgs=%d head-match=%s" % (len(anc_msgs), anc_ok))
+
+# TC-S7: independent retention (user's core ask)
+D14d = DROOT + "/sql_audit_c14d"
+shutil.rmtree(D14d, ignore_errors=True)
+c14d = fresh()
+c14d.execute("SET GLOBAL sql_audit_path='%s'" % D14d)
+c14d.execute("SET GLOBAL sql_audit_max_file_mb=1")
+c14d.execute("SET GLOBAL sql_audit_conn_retention_files=2")
+for i in range(60):
+    c14d.execute("SELECT sql_audit_authn_chain('%s', 'a', 'v')" % ('r%d-%s' % (i, 'p' * 30000))).fetchone()
+time.sleep(2.0)
+c_files_d = [f for f in os.listdir(D14d) if f.startswith("conn-")]
+v_after_prune = c14d.execute("SELECT * FROM sql_audit_verify()").fetchone()
+h_after = c14d.execute("SELECT * FROM sql_audit_health()").fetchone()
+c14d.close()
+verdict("G14-retention", len(c_files_d) == 2 and v_after_prune[0] == True and v_after_prune[5] == True,
+        "conn files=%d(=2), s_ok=%s c_ok=%s after prune" % (
+            len(c_files_d), v_after_prune[0], v_after_prune[5]))
+
+# TC-S8: halt isolation (C halts, S keeps writing)
+D14e = DROOT + "/sql_audit_c14e"
+shutil.rmtree(D14e, ignore_errors=True)
+c14e = fresh()
+c14e.execute("SET GLOBAL sql_audit_path='%s'" % D14e)
+c14e.execute("SET GLOBAL sql_audit_max_file_mb=1")
+c14e.execute("SET GLOBAL sql_audit_conn_retention_files=1")
+c14e.execute("SET GLOBAL sql_audit_conn_retention_policy='halt'")
+for i in range(50):
+    c14e.execute("SELECT sql_audit_authn_chain('%s', 'a', 'v')" % ('h%d-%s' % (i, 'q' * 30000))).fetchone()
+c14e.execute("SELECT 4242")   # STMT must still land after C halted
+time.sleep(2.0)
+h14e = c14e.execute("SELECT * FROM sql_audit_health()").fetchone()
+a14e = [r for r in get_records(D14e) if r.get("query") == "SELECT 4242"]
+v14e = c14e.execute("SELECT * FROM sql_audit_verify()").fetchone()
+c14e.close()
+verdict("G14-halt", h14e[15] == True and len(a14e) >= 1 and v14e[0] == True,
+        "c_halted=%s, STMT landed=%d, s_ok=%s" % (h14e[15], len(a14e), v14e[0]))
+
+# TC-S10: oversize CONN segmented on .conn topic
+D14f = DROOT + "/sql_audit_c14f"
+shutil.rmtree(D14f, ignore_errors=True)
+c14f = fresh()
+c14f.execute("SET GLOBAL sql_audit_path='%s'" % D14f)
+nats_on(c14f, 'nats://localhost:4222')
+c14f.execute("SET GLOBAL sql_audit_nats_subject='c14s.e2e'")
+c14f.execute("SET GLOBAL sql_audit_mode='both'")
+c14f.execute("SELECT sql_audit_authn_chain('warm', 't', 'v')").fetchone()
+time.sleep(1.0)
+s_cs, f_cs = _nats_sub("c14s.e2e.conn")
+big_cid = "C" * 2100000   # conn_id is unbounded -> oversize CONN record
+c14f.execute("SELECT sql_audit_authn_chain('%s', 'a', 'v')" % big_cid).fetchone()
+time.sleep(4.0)
+frames14 = _recv_payload(s_cs, f_cs, want=12, timeout=10.0)
+drain()
+c14f.close()
+seg14 = [m for m in frames14 if m[:8] == b"SQLASEG1"]
+groups14 = {}
+for m in seg14:
+    sid, idx, total = _struct.unpack(">IHH", m[8:16])
+    groups14.setdefault(sid, {})[idx] = m[16:]
+reas14 = None
+for sid, parts in groups14.items():
+    if len(parts) == max(parts):
+        reas14 = b"".join(parts[i] for i in range(1, max(parts) + 1))
+local14 = [r for r in get_records(D14f) if r.get("record_type") == "CONN" and len(r.get("token_fp", "")) > 0]
+big_local = [r for r in get_records(D14f) if r.get("record_type") == "CONN" and len(r.get("conn_id", "")) > 2000000]
+ok14f = False
+if reas14 and big_local:
+    rr = json.loads(reas14)
+    ok14f = rr.get("entry_hmac") == big_local[0].get("entry_hmac") and rr.get("seq") == big_local[0].get("seq")
+verdict("G14-seg-c", ok14f,
+        "c-frames=%d reassembled=%s hmac-match=%s" % (len(seg14), reas14 is not None, ok14f))
+
+# TC-S11: degrade -> C/S both fall back locally; rebind resumes
+D14g = DROOT + "/sql_audit_c14g"
+shutil.rmtree(D14g, ignore_errors=True)
+c14g = fresh()
+c14g.execute("SET GLOBAL sql_audit_path='%s'" % D14g)
+nats_on(c14g, 'nats://localhost:4222')
+c14g.execute("SET GLOBAL sql_audit_nats_subject='c14g.e2e'")
+c14g.execute("SET GLOBAL sql_audit_mode='both'")
+c14g.execute("CREATE OR REPLACE SECRET natstest (TYPE nats_rw, URL 'nats://localhost:19999')")
+c14g.execute("SELECT sql_audit_authn_chain('dg1', 't', 'v')").fetchone()
+c14g.execute("SELECT 5")
+time.sleep(2.5)
+recs_g = get_records(D14g)
+c_local = [r for r in recs_g if r.get("record_type") == "CONN"]
+s_local = [r for r in recs_g if r.get("query") == "SELECT 5"]
+h14g = c14g.execute("SELECT * FROM sql_audit_health()").fetchone()
+# recover via new secret name
+nats_on(c14g, 'nats://localhost:4222', secret="natstest2")
+c14g.execute("SELECT sql_audit_authn_chain('dg2', 't2', 'v')").fetchone()
+t_rec = time.time() + 10
+while time.time() < t_rec:
+    if c14g.execute("SELECT * FROM sql_audit_health()").fetchone()[6] >= 1:
+        break
+    time.sleep(0.3)
+h14g2 = c14g.execute("SELECT * FROM sql_audit_health()").fetchone()
+c14g.close()
+verdict("G14-degrade", len(c_local) >= 1 and len(s_local) >= 1 and h14g[7] >= 1 and h14g2[6] >= 1,
+        "degraded local C=%d S=%d err=%d -> resumed pub=%d" % (
+            len(c_local), len(s_local), h14g[7], h14g2[6]))
+
+# TC-S12: foreign-layout dir -> verify errors cleanly, no crash
+D14h = DROOT + "/sql_audit_c14h"
+shutil.rmtree(D14h, ignore_errors=True)
+os.makedirs(D14h)
+open(os.path.join(D14h, "audit-000001.jsonl"), "w").write('{"seq":1,"record_type":"STMT","entry_hmac":"x"}\n')
+c14h = fresh()
+c14h.execute("SET GLOBAL sql_audit_path='%s'" % D14h)
+v14h = c14h.execute("SELECT * FROM sql_audit_verify()").fetchone()   # must not crash/hang
+c14h.close()
+verdict("G14-foreign", v14h[0] == False or v14h[5] == False,
+        "foreign dir: s_ok=%s c_ok=%s (errors, no crash)" % (v14h[0], v14h[5]))
+
+# TC-S9: concurrent CONN+STMT from two connections keep both chains linear
+D14i = DROOT + "/sql_audit_c14i"
+drain()
+shutil.rmtree(D14i, ignore_errors=True)
+ca14 = fresh()
+ca14.execute("SET GLOBAL sql_audit_path='%s'" % D14i)
+nats_on(ca14, 'nats://localhost:4222')
+ca14.execute("SET GLOBAL sql_audit_nats_subject='c14i.e2e'")
+ca14.execute("SET GLOBAL sql_audit_mode='both'")
+def b14():
+    cb14 = fresh()
+    cb14.execute("SET GLOBAL sql_audit_path='%s'" % D14i)
+    for i in range(80):
+        cb14.execute("SELECT sql_audit_authn_chain('p%d', 'tk', 'v')" % i).fetchone()
+        cb14.execute("SELECT %d" % (3000 + i))
+    cb14.close()
+tb14 = _th.Thread(target=b14)
+tb14.start()
+for i in range(80):
+    ca14.execute("SELECT sql_audit_authn_chain('q%d', 'tk', 'v')" % i).fetchone()
+    ca14.execute("SELECT %d" % (5000 + i))
+tb14.join()
+drain(20)
+v14i = ca14.execute("SELECT * FROM sql_audit_verify()").fetchone()
+h14i = ca14.execute("SELECT * FROM sql_audit_health()").fetchone()
+ca14.close()
+seqs_c = sorted(r["seq"] for r in get_records(D14i) if r.get("record_type") == "CONN")
+seqs_s = sorted(r["seq"] for r in get_records(D14i) if r.get("record_type") != "CONN")
+mono_c = all(seqs_c[i] < seqs_c[i+1] for i in range(len(seqs_c)-1))
+mono_s = all(seqs_s[i] < seqs_s[i+1] for i in range(len(seqs_s)-1))
+verdict("G14-parallel", v14i[0] == True and v14i[5] == True and mono_c and mono_s
+        and len(seqs_c) == 160 and len(seqs_s) >= 160,
+        "C=%d(exact) S=%d(>=160, async leftovers) chains ok=%s/%s mono=%s/%s" % (
+            len(seqs_c), len(seqs_s), v14i[0], v14i[5], mono_c, mono_s))
+
+for dd in [D14, D14b, D14c, D14d, D14e, D14f, D14g, D14h, D14i]:
+    shutil.rmtree(dd, ignore_errors=True)
+c_rst14 = fresh()
+c_rst14.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
+c_rst14.execute("SET GLOBAL sql_audit_conn_retention_files=32")
+c_rst14.execute("SET GLOBAL sql_audit_conn_retention_policy='prune'")
+c_rst14.close()
 
 # === SUMMARY ===
 log("\n" + "=" * 70)

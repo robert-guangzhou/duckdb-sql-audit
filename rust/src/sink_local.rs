@@ -123,6 +123,10 @@ pub struct SinkConfig {
     pub max_file_mb: u64,
     pub retention_files: usize,
     pub retention_policy: RetentionPolicy,
+    /// File-name prefix for this sink's series: "audit-" (STMT/SYS) or
+    /// "conn-" (CONN). All discovery (tail/reopen/retention/count) is
+    /// prefix-scoped so the two series never prune or rebase each other.
+    pub prefix: &'static str,
 }
 
 pub struct LocalSink {
@@ -137,6 +141,7 @@ pub struct LocalSink {
     current_path: PathBuf,
     current_size: u64,
     file_counter: u64,
+    prefix: &'static str,
 }
 
 impl LocalSink {
@@ -150,7 +155,7 @@ impl LocalSink {
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(num) = name.strip_prefix("audit-") {
+                if let Some(num) = name.strip_prefix(self.prefix) {
                     if let Some(num) = num.strip_suffix(".jsonl") {
                         if let Ok(n) = num.parse::<u64>() { max_counter = max_counter.max(n); }
                     }
@@ -158,7 +163,7 @@ impl LocalSink {
             }
         }
         if let Some(mut w) = self.current_file.take() { let _ = w.flush(); }
-        let path = self.dir.join(format!("audit-{:06}.jsonl", max_counter));
+        let path = self.dir.join(format!("{}{:06}.jsonl", self.prefix, max_counter));
         if let Ok(f) = open_append(&path) {
             let size = f.metadata().map(|m| m.len()).unwrap_or(0);
             self.current_file = Some(BufWriter::new(f));
@@ -178,11 +183,12 @@ impl LocalSink {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
+        let prefix = config.prefix;
         let mut max_counter = 0u64;
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(num) = name.strip_prefix("audit-") {
+                if let Some(num) = name.strip_prefix(prefix) {
                     if let Some(num) = num.strip_suffix(".jsonl") {
                         if let Ok(n) = num.parse::<u64>() { max_counter = max_counter.max(n); }
                     }
@@ -193,10 +199,10 @@ impl LocalSink {
         // loss mid-write) would be silently skipped and glue to future
         // appends — truncate it so the gap is clean and detectable.
         if max_counter >= 1 {
-            truncate_torn_tail(&dir.join(format!("audit-{:06}.jsonl", max_counter)));
+            truncate_torn_tail(&dir.join(format!("{}{:06}.jsonl", prefix, max_counter)));
         }
         let counter = max_counter + 1;
-        let path = dir.join(format!("audit-{:06}.jsonl", counter));
+        let path = dir.join(format!("{}{:06}.jsonl", prefix, counter));
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -215,6 +221,7 @@ impl LocalSink {
             disk_free_pct: None,
             current_file: Some(BufWriter::new(file)),
             current_path: path, current_size: size, file_counter: counter,
+            prefix,
         })
     }
 
@@ -297,7 +304,7 @@ impl LocalSink {
             self.enforce_retention();
         }
         self.file_counter += 1;
-        let path = self.dir.join(format!("audit-{:06}.jsonl", self.file_counter));
+        let path = self.dir.join(format!("{}{:06}.jsonl", self.prefix, self.file_counter));
         #[cfg(unix)]
         let opened = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -317,7 +324,7 @@ impl LocalSink {
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(num) = name.strip_prefix("audit-") {
+                if let Some(num) = name.strip_prefix(self.prefix) {
                     if let Some(num) = num.strip_suffix(".jsonl") {
                         if let Ok(n) = num.parse::<u64>() { files.push((n, entry.path())); }
                     }
@@ -338,7 +345,7 @@ impl LocalSink {
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("audit-") && name.ends_with(".jsonl") { count += 1; }
+                if name.starts_with(self.prefix) && name.ends_with(".jsonl") { count += 1; }
             }
         }
         count
@@ -353,11 +360,17 @@ impl LocalSink {
     /// fixed window (multi-KB SQL is normal), and returning None on a large
     /// tail silently disables the rebase protection.
     pub fn read_tail(dir: &Path) -> Option<(u64, String)> {
+        Self::read_tail_prefixed(dir, "audit-")
+    }
+
+    /// Prefix-scoped tail read: the CONN series keeps its own chain tail in
+    /// conn-*.jsonl independent of the audit-* series.
+    pub fn read_tail_prefixed(dir: &Path, prefix: &str) -> Option<(u64, String)> {
         let mut files: Vec<PathBuf> = Vec::new();
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("audit-") && name.ends_with(".jsonl") { files.push(entry.path()); }
+            if name.starts_with(prefix) && name.ends_with(".jsonl") { files.push(entry.path()); }
         }
         files.sort();
         for path in files.iter().rev() {
@@ -399,7 +412,7 @@ impl LocalSink {
     }
 
     pub fn read_all_records(&self) -> Result<Vec<serde_json::Value>, String> {
-        Self::read_records_in_dir(&self.dir).map(|(r, _)| r)
+        Self::read_records_in_dir_prefixed(&self.dir, self.prefix).map(|(r, _)| r)
     }
 
     /// Read every record under an audit dir. Associated so verify can read a
@@ -410,13 +423,17 @@ impl LocalSink {
     /// the caller re-reads once so policy-prune converges to a clean window
     /// while an attack-deleted MIDDLE file still shows its gap.
     pub fn read_records_in_dir(dir: &Path) -> Result<(Vec<serde_json::Value>, usize), String> {
+        Self::read_records_in_dir_prefixed(dir, "audit-")
+    }
+
+    pub fn read_records_in_dir_prefixed(dir: &Path, prefix: &str) -> Result<(Vec<serde_json::Value>, usize), String> {
         let mut records = Vec::new();
         let mut failed = 0usize;
         let mut files: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("audit-") && name.ends_with(".jsonl") { files.push(entry.path()); }
+                if name.starts_with(prefix) && name.ends_with(".jsonl") { files.push(entry.path()); }
             }
         }
         files.sort();
@@ -458,4 +475,37 @@ pub fn disk_free_percent_dir(dir: &Path) -> Option<u64> {
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut _tf) };
     if ok == 0 || total == 0 { return None; }
     Some((free * 100) / total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_for(dir: &std::path::Path, prefix: &'static str, keep: usize) -> SinkConfig {
+        SinkConfig { dir: dir.to_path_buf(), max_file_mb: 64,
+                    retention_files: keep, retention_policy: RetentionPolicy::Prune, prefix }
+    }
+
+    #[test]
+    fn series_prefixes_are_isolated() {
+        let dir = std::env::temp_dir().join(format!("sa-sink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sa = LocalSink::new(cfg_for(&dir, "audit-", 32)).unwrap();
+        let mut sc = LocalSink::new(cfg_for(&dir, "conn-", 32)).unwrap();
+        assert!(sa.append("{\"seq\": 1, \"entry_hmac\": \"aa\"}"));
+        assert!(sc.append("{\"seq\": 2, \"entry_hmac\": \"bb\"}"));
+        assert!(sc.append("{\"seq\": 4, \"entry_hmac\": \"cc\"}"));
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".jsonl")).collect();
+        assert!(names.contains(&"audit-000001.jsonl".to_string()), "{:?}", names);
+        assert!(names.contains(&"conn-000001.jsonl".to_string()), "{:?}", names);
+        // counts are per-series, not per-dir
+        assert_eq!(sa.existing_record_count(), 1);
+        assert_eq!(sc.existing_record_count(), 2);
+        // tails are per-series
+        assert_eq!(LocalSink::read_tail_prefixed(&dir, "audit-").unwrap().0, 1);
+        assert_eq!(LocalSink::read_tail_prefixed(&dir, "conn-").unwrap().0, 4);  // last seq, gaps tolerated
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

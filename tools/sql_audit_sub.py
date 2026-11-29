@@ -38,8 +38,14 @@ class NatsSubscriber:
         self.sock = socket.create_connection(tuple(host_port.rsplit(":", 1)), timeout=5)
         self.buf = b""
         self._read_line()  # INFO
-        self.sock.sendall(b'CONNECT {"verbose":false}\r\nSUB ' + subject.encode()
-                          + b' 1\r\nSUB ' + subject.encode() + b'.anchor 2\r\nPING\r\n')
+        sbytes = subject.encode()
+        # S-series (STMT/SYS) + C-series (CONN): separate records and anchor
+        # subjects per series; sid-scoped reassembly stays per-series below.
+        self.sock.sendall(b'CONNECT {"verbose":false}\r\n'
+                          b'SUB ' + sbytes + b' 1\r\n'
+                          b'SUB ' + sbytes + b'.anchor 2\r\n'
+                          b'SUB ' + sbytes + b'.conn 3\r\n'
+                          b'SUB ' + sbytes + b'.conn.anchor 4\r\nPING\r\n')
         while True:
             line = self._read_line(block_timeout=5.0)
             if line is None or "PONG" in line:
@@ -80,7 +86,7 @@ class NatsSubscriber:
         return payload
 
     def messages(self, deadline):
-        """Yield (is_anchor, payload bytes) until the deadline."""
+        """Yield (is_anchor, is_conn, payload bytes) until the deadline."""
         while time.time() < deadline:
             line = self._read_line(block_timeout=0.5)
             if line is None:
@@ -94,7 +100,8 @@ class NatsSubscriber:
                 payload = self._read_payload(size, block_timeout=2.0)
                 if payload is None:
                     break
-                yield parts[1].endswith(".anchor"), payload
+                subj = parts[1]
+                yield subj.endswith(".anchor"), subj.endswith(".conn"), payload
             # INFO / PING / PONG / +OK / -ERR: ignored
 
 
@@ -158,12 +165,15 @@ def verify_record_hmac(rec, key):
     return True
 
 
-def disk_max_seq(audit_dir):
+def disk_max_seq(audit_dir, prefix="audit-"):
+    """(max_seq, count) — and, under the shared global seq, the count of
+    records ABOVE a threshold is the honest tail-loss measure (seq values
+    are not per-dir contiguous, so max-minus-max is not a record count)."""
     mx, n = 0, 0
     if not os.path.isdir(audit_dir):
         return mx, n
     for fn in sorted(os.listdir(audit_dir)):
-        if fn.endswith(".jsonl"):
+        if fn.startswith(prefix) and fn.endswith(".jsonl"):
             for line in open(os.path.join(audit_dir, fn), encoding="utf-8", errors="replace"):
                 if not line.strip():
                     continue
@@ -174,6 +184,23 @@ def disk_max_seq(audit_dir):
                 n += 1
                 mx = max(mx, r.get("seq", 0))
     return mx, n
+
+def disk_above(audit_dir, prefix, above_seq):
+    n = 0
+    if not os.path.isdir(audit_dir):
+        return n
+    for fn in sorted(os.listdir(audit_dir)):
+        if fn.startswith(prefix) and fn.endswith(".jsonl"):
+            for line in open(os.path.join(audit_dir, fn), encoding="utf-8", errors="replace"):
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if r.get("seq", 0) > above_seq:
+                    n += 1
+    return n
 
 
 def main():
@@ -188,27 +215,41 @@ def main():
 
     key = load_key(args.keyfile) if args.keyfile else None
     sub = NatsSubscriber(args.url, args.subject)
-    seg = SegReassembler()
+    seg = SegReassembler()          # S-series (STMT/SYS)
+    seg_c = SegReassembler()        # C-series (CONN)
 
     stats = {"records": 0, "anchors": 0, "seg_frames": 0, "seg_complete": 0,
-             "hmac_ok": 0, "hmac_bad": 0, "incomplete_groups": []}
+             "hmac_ok": 0, "hmac_bad": 0, "incomplete_groups": [],
+             "c_records": 0, "c_anchors": 0, "c_seg_frames": 0, "c_seg_complete": 0,
+             "c_hmac_ok": 0, "c_hmac_bad": 0}
     max_seq = 0
+    c_max_seq = 0
     max_anchor = None
     out_fp = open(args.out, "a", encoding="utf-8") if args.out else None
     deadline = time.time() + args.duration
     next_sweep = time.time() + 1.0
 
-    for is_anchor, payload in sub.messages(deadline):
+    for is_anchor, is_conn, payload in sub.messages(deadline):
         if payload[:8] == SEG_MAGIC:
-            stats["seg_frames"] += 1
-            data = seg.feed(payload)
-            if data is None:
-                continue  # waiting for the remaining frames of this group
-            stats["seg_complete"] += 1
+            if is_conn:
+                stats["c_seg_frames"] += 1
+                data = seg_c.feed(payload)
+                if data is None:
+                    continue
+                stats["c_seg_complete"] += 1
+            else:
+                stats["seg_frames"] += 1
+                data = seg.feed(payload)
+                if data is None:
+                    continue  # waiting for the remaining frames of this group
+                stats["seg_complete"] += 1
         else:
             data = payload  # normal single message
         if is_anchor:
-            stats["anchors"] += 1
+            if is_conn:
+                stats["c_anchors"] += 1
+            else:
+                stats["anchors"] += 1
             try:
                 a = json.loads(data)
                 if max_anchor is None or a.get("seq", 0) > max_anchor.get("seq", 0):
@@ -221,14 +262,24 @@ def main():
         except Exception:
             print("[sub] non-JSON payload (%d B) on record subject" % len(data), file=sys.stderr)
             continue
-        stats["records"] += 1
-        max_seq = max(max_seq, rec.get("seq", 0))
-        if key is not None:
-            if verify_record_hmac(rec, key):
-                stats["hmac_ok"] += 1
-            else:
-                stats["hmac_bad"] += 1
-                print("[sub] HMAC MISMATCH at seq=%s" % rec.get("seq"), file=sys.stderr)
+        if is_conn:
+            stats["c_records"] += 1
+            c_max_seq = max(c_max_seq, rec.get("seq", 0))
+            if key is not None:
+                if verify_record_hmac(rec, key):
+                    stats["c_hmac_ok"] += 1
+                else:
+                    stats["c_hmac_bad"] += 1
+                    print("[sub] C-series HMAC MISMATCH at seq=%s" % rec.get("seq"), file=sys.stderr)
+        else:
+            stats["records"] += 1
+            max_seq = max(max_seq, rec.get("seq", 0))
+            if key is not None:
+                if verify_record_hmac(rec, key):
+                    stats["hmac_ok"] += 1
+                else:
+                    stats["hmac_bad"] += 1
+                    print("[sub] HMAC MISMATCH at seq=%s" % rec.get("seq"), file=sys.stderr)
         if out_fp:
             out_fp.write(json.dumps(rec) + "\n")
 
@@ -251,23 +302,38 @@ def main():
     print(json.dumps({
         "records": stats["records"],
         "max_seq_received": max_seq,
+        "c_records": stats["c_records"],
+        "c_max_seq_received": c_max_seq,
+        "c_anchors": stats["c_anchors"],
         "anchors": stats["anchors"],
         "max_anchor": max_anchor,
         "seg_frames": stats["seg_frames"],
         "seg_complete": stats["seg_complete"],
         "hmac_ok": stats["hmac_ok"],
         "hmac_bad": stats["hmac_bad"],
+        "c_seg_frames": stats["c_seg_frames"],
+        "c_seg_complete": stats["c_seg_complete"],
+        "c_hmac_ok": stats["c_hmac_ok"],
+        "c_hmac_bad": stats["c_hmac_bad"],
         "incomplete_groups": stats["incomplete_groups"],
     }, indent=2))
 
     if args.reconcile:
-        dmx, dn = disk_max_seq(args.reconcile)
-        gap = dmx - max_seq
+        dmx, dn = disk_max_seq(args.reconcile, "audit-")
+        gap = disk_above(args.reconcile, "audit-", max_seq)
+        dmx_c, dn_c = disk_max_seq(args.reconcile, "conn-")
+        gap_c = disk_above(args.reconcile, "conn-", c_max_seq)
         print(json.dumps({
             "reconcile_dir": args.reconcile,
             "disk_max_seq": dmx, "disk_records": dn,
             "received_max_seq": max_seq,
             "gap_disk_minus_received": gap,
+            "c_disk_max_seq": dmx_c, "c_disk_records": dn_c,
+            "c_received_max_seq": c_max_seq,
+            "c_gap_disk_minus_received": gap_c,
+            "c_verdict": ("OK" if gap_c == 0 else
+                          "C-series TAIL LOSS: %d" % gap_c if gap_c > 0 else
+                          "C-series subscriber ahead by %d" % (-gap_c)),
             "verdict": ("OK: subscriber saw everything on disk"
                         if gap == 0 else
                         "TAIL LOSS: %d record(s) on disk never reached the subscriber"
@@ -275,7 +341,7 @@ def main():
                         "subscriber is AHEAD of disk by %d (writer flush lag or "
                         "dir mismatch)" % (-gap)),
         }, indent=2))
-        sys.exit(0 if gap == 0 else 2)
+        sys.exit(0 if gap == 0 and gap_c == 0 else 2)
 
 
 if __name__ == "__main__":

@@ -347,6 +347,10 @@ static unique_ptr<FunctionData> HealthBind(ClientContext &, TableFunctionBindInp
     names.push_back("hook_state");  types.push_back(LogicalType::VARCHAR);
     names.push_back("authn_delegate"); types.push_back(LogicalType::VARCHAR);
     names.push_back("authz_delegate"); types.push_back(LogicalType::VARCHAR);
+    // C-series (CONN): records/files/halted of conn-*.jsonl
+    names.push_back("c_records");    types.push_back(LogicalType::BIGINT);
+    names.push_back("c_files");      types.push_back(LogicalType::BIGINT);
+    names.push_back("c_halted");     types.push_back(LogicalType::BOOLEAN);
     return nullptr;
 }
 static unique_ptr<GlobalTableFunctionState> HealthInit(ClientContext &, TableFunctionInitInput &) {
@@ -391,10 +395,13 @@ static void HealthFn(ClientContext &ctx, TableFunctionInput &data, DataChunk &ou
     output.SetValue(10, 0, Value(hook_str));
     output.SetValue(11, 0, Value(GetOwnStr(*ctx.db, SET_DELEGATE_A)));
     output.SetValue(12, 0, Value(GetOwnStr(*ctx.db, SET_DELEGATE_Z)));
+    output.SetValue(13, 0, Value::BIGINT(sql_audit_get_conn_series_records()));
+    output.SetValue(14, 0, Value::BIGINT(sql_audit_get_conn_file_count()));
+    output.SetValue(15, 0, Value::BOOLEAN(sql_audit_get_conn_halted() != 0));
     st.done = true;
 }
 
-// === Verify (5 columns: + window_start_seq, total from disk) ===
+// === Verify (10 columns: S-series 5 + C-series 5) ===
 struct VerifyState : GlobalTableFunctionState { bool done = false; };
 static unique_ptr<FunctionData> VerifyBind(ClientContext &, TableFunctionBindInput &,
                                             vector<LogicalType> &types, vector<Identifier> &names) {
@@ -403,6 +410,12 @@ static unique_ptr<FunctionData> VerifyBind(ClientContext &, TableFunctionBindInp
     names.push_back("total_records"); types.push_back(LogicalType::BIGINT);
     names.push_back("chain_head"); types.push_back(LogicalType::VARCHAR);
     names.push_back("window_start_seq"); types.push_back(LogicalType::BIGINT);
+    // C-series (conn-*.jsonl): independent chain check
+    names.push_back("c_ok");          types.push_back(LogicalType::BOOLEAN);
+    names.push_back("c_first_bad_seq"); types.push_back(LogicalType::BIGINT);
+    names.push_back("c_total_records"); types.push_back(LogicalType::BIGINT);
+    names.push_back("c_chain_head");  types.push_back(LogicalType::VARCHAR);
+    names.push_back("c_window_start_seq"); types.push_back(LogicalType::BIGINT);
     return nullptr;
 }
 static unique_ptr<GlobalTableFunctionState> VerifyInit(ClientContext &, TableFunctionInitInput &) {
@@ -412,28 +425,45 @@ static void VerifyFn(ClientContext &, TableFunctionInput &data, DataChunk &outpu
     auto &st = data.global_state->Cast<VerifyState>();
     if (st.done) { output.SetCardinality(0); return; }
     char head[65] = {0};
-    int64_t window_start = -1;
-    int64_t disk_total = 0;
+    char c_head[65] = {0};
+    int64_t window_start = -1, c_window_start = -1;
+    int64_t disk_total = 0, c_disk_total = 0;
     int64_t result = sql_audit_verify(head, 64, &window_start, &disk_total);
+    int64_t c_result = sql_audit_verify_conn(c_head, 64, &c_window_start, &c_disk_total);
     output.SetCardinality(1);
     output.SetValue(0, 0, Value::BOOLEAN(result == 0));
     output.SetValue(1, 0, Value::BIGINT(result));
     output.SetValue(2, 0, Value::BIGINT(disk_total));
     output.SetValue(3, 0, Value(string(head, strnlen(head, 64))));
     output.SetValue(4, 0, Value::BIGINT(window_start));
+    output.SetValue(5, 0, Value::BOOLEAN(c_result == 0));
+    output.SetValue(6, 0, Value::BIGINT(c_result));
+    output.SetValue(7, 0, Value::BIGINT(c_disk_total));
+    output.SetValue(8, 0, Value(string(c_head, strnlen(c_head, 64))));
+    output.SetValue(9, 0, Value::BIGINT(c_window_start));
     st.done = true;
 }
 
 // === Settings callbacks (unchanged from Phase 3) ===
 static void PathSetCallback(ClientContext &ctx, SetScope scope, Value &input) {
     auto path = input.ToString();
-    sql_audit_set_path(path.c_str(), (int64_t)path.size());
+    int32_t rc = sql_audit_set_path(path.c_str(), (int64_t)path.size());
+    if (rc != 0) {
+        fprintf(stderr, "sql_audit: SET sql_audit_path failed rc=%d for %s\n", rc, path.c_str());
+    }
 }
 static void MaxFileMbCallback(ClientContext &ctx, SetScope scope, Value &input) {
     sql_audit_set_max_file_mb(input.GetValue<int64_t>());
 }
 static void RetentionFilesCallback(ClientContext &ctx, SetScope scope, Value &input) {
     sql_audit_set_retention_files(input.GetValue<int64_t>());
+}
+static void ConnRetentionFilesCallback(ClientContext &ctx, SetScope scope, Value &input) {
+    sql_audit_set_conn_retention_files(input.GetValue<int64_t>());
+}
+static void ConnRetentionPolicyCallback(ClientContext &ctx, SetScope scope, Value &input) {
+    auto policy = input.ToString();
+    sql_audit_set_conn_retention_policy((policy == "halt") ? 1 : 0);
 }
 static void RetentionPolicyCallback(ClientContext &ctx, SetScope scope, Value &input) {
     auto policy = input.ToString();
@@ -586,6 +616,10 @@ static void LoadInternal(ExtensionLoader &loader) {
                               LogicalType::VARCHAR, Value(""), NatsSecretCallback, SetScope::GLOBAL);
     config.AddExtensionOption("sql_audit_nats_rw_path", "Path to the nats_rw extension binary the bridge LOADs on its own connection (empty = bare LOAD nats_rw via extension dir)",
                               LogicalType::VARCHAR, Value(""), NatsRwPathCallback, SetScope::GLOBAL);
+    config.AddExtensionOption("sql_audit_conn_retention_files", "Max conn-*.jsonl files for the CONN series (independent of audit-* retention)",
+                              LogicalType::BIGINT, Value::BIGINT(32), ConnRetentionFilesCallback, SetScope::GLOBAL);
+    config.AddExtensionOption("sql_audit_conn_retention_policy", "CONN series retention: prune or halt (independent of audit-* policy)",
+                              LogicalType::VARCHAR, Value("prune"), ConnRetentionPolicyCallback, SetScope::GLOBAL);
     config.AddExtensionOption("sql_audit_disk_free_pct", "Stop writing when disk free %% below this (0=disabled)",
                               LogicalType::BIGINT, Value::BIGINT(5), DiskFreePctCallback, SetScope::GLOBAL);
     // internal per-DB hook state (do not SET manually)

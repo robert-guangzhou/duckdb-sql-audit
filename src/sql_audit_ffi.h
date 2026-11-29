@@ -43,6 +43,14 @@ int32_t sql_audit_conn_reject_add(void);
 int32_t sql_audit_set_key_file(const char* path, int64_t path_len);
 int32_t sql_audit_set_nats_confirm(int32_t on);
 int32_t sql_audit_set_disk_free_pct(int64_t pct);
+// C-series (CONN) independent retention + dual-chain verify/health
+void sql_audit_set_conn_retention_files(int64_t count);
+void sql_audit_set_conn_retention_policy(int32_t halt);
+int64_t sql_audit_get_conn_series_records(void);
+int64_t sql_audit_get_conn_file_count(void);
+int32_t sql_audit_get_conn_halted(void);
+int64_t sql_audit_verify_conn(char* out_head, int64_t head_len,
+                              int64_t* window_start, int64_t* disk_total);
 int64_t sql_audit_get_disk_free_pct(void);
 // Bridge to nats_rw extension (v2.0). Payloads are hex-encoded raw bytes
 // with explicit lengths (SEG frames contain NULs); rebuilt via unhex().

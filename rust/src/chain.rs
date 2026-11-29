@@ -169,12 +169,23 @@ impl AuditChain {
                        principal: &str, verdict: &str,
                        query_sha256: &str) -> (u64, String) {
         self.seq += 1;
+        self.seal_entry(self.seq, ts_ms, record_type, principal, verdict, query_sha256)
+    }
+
+    /// Seal a record at an EXTERNALLY allocated seq. The engine shares one
+    /// global seq counter across the S-chain (STMT/SYS) and C-chain (CONN):
+    /// each series' prev_hmac closes within itself, but seq stays a global
+    /// timeline (a CONN record's seq locates it among all records).
+    pub fn seal_entry(&mut self, seq: u64, ts_ms: i64, record_type: &str,
+                      principal: &str, verdict: &str,
+                      query_sha256: &str) -> (u64, String) {
+        debug_assert!(seq > self.seq, "seal_entry requires forward seq");
         let canonical = format!("{}|{}|{}|{}|{}|{}|{}",
-            self.seq, ts_ms, record_type, principal, verdict, query_sha256, self.prev_hmac);
+            seq, ts_ms, record_type, principal, verdict, query_sha256, self.prev_hmac);
         let hmac = self.key.hmac_hex(canonical.as_bytes());
-        let result = (self.seq, hmac.clone());
-        self.prev_hmac = hmac;
-        result
+        self.seq = seq;
+        self.prev_hmac = hmac.clone();
+        (seq, hmac)
     }
 
     /// Verify a chain entry
@@ -197,4 +208,42 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 pub fn hex_encode(data: &[u8]) -> String {
     data.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_entry_uses_external_seq_and_closes_chain() {
+        let dir = std::env::temp_dir().join(format!("sa-chain-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = AuditChain::new(&dir, 0, None).unwrap();
+        // global-seq simulation: S takes 1, C takes 2, S takes 3
+        let (_, h1) = c.seal_entry(1, 1, "STMT", "p", "PASS", "qs1");
+        let (_, h2) = c.seal_entry(2, 2, "CONN", "p", "ok", "tf1");
+        let (_, h3) = c.seal_entry(3, 3, "STMT", "p", "PASS", "qs2");
+        // chain head closes within the series regardless of seq gaps
+        assert_eq!(c.seq(), 3);
+        assert_eq!(c.chain_head(), h3.as_str());
+        assert_ne!(h1, h2);
+        // rollback restores seq+head; a skipped number stays skipped (legal gap)
+        c.rollback(2, h2.clone());
+        assert_eq!(c.seq(), 2);
+        assert_eq!(c.chain_head(), h2.as_str());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_entry_matches_seal() {
+        let dir = std::env::temp_dir().join(format!("sa-chain-vtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = AuditChain::new(&dir, 0, None).unwrap();
+        let (seq, h) = c.seal_entry(7, 42, "CONN", "u", "ok", "fp");
+        assert!(c.verify_entry(7, 42, "CONN", "u", "ok", "fp", ZERO_HASH, &h));
+        assert!(!c.verify_entry(8, 42, "CONN", "u", "ok", "fp", ZERO_HASH, &h));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

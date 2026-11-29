@@ -36,6 +36,10 @@ pub struct EngineConfig {
     pub nats_confirm: bool,
     /// nats_rw secret name (v2.0: replaces nats_url + six-param auth)
     pub nats_secret_name: Option<String>,
+    /// CONN series (C-series) independent retention: conn-*.jsonl files are
+    /// pruned/halted by their OWN budget, never by the audit-* series'.
+    pub conn_retention_files: usize,
+    pub conn_retention_policy: RetentionPolicy,
 }
 
 impl Default for EngineConfig {
@@ -55,17 +59,32 @@ impl Default for EngineConfig {
             key_file: None,
             nats_confirm: false,
             nats_secret_name: None,
+            conn_retention_files: 32,
+            conn_retention_policy: RetentionPolicy::Prune,
         }
     }
 }
 
 pub struct AuditEngine {
     config: Arc<Mutex<EngineConfig>>,
+    /// S-series (STMT/SYS): audit-*.jsonl, <subject>, .anchor
     chain: Arc<Mutex<Option<AuditChain>>>,
     sink: Arc<Mutex<Option<LocalSink>>>,
+    /// C-series (CONN): conn-*.jsonl, <subject>.conn, .conn.anchor —
+    /// separate chain (same key), separate files, independent retention.
+    conn_chain: Arc<Mutex<Option<AuditChain>>>,
+    conn_sink: Arc<Mutex<Option<LocalSink>>>,
     nats_sink: Arc<Mutex<Option<BridgeSink>>>,
     record_count: Arc<Mutex<u64>>,
+    conn_record_count: Arc<Mutex<u64>>,
     anchor_counter: Arc<Mutex<u64>>,
+    conn_anchor_counter: Arc<Mutex<u64>>,
+    /// Global seq shared by BOTH series: each chain's prev_hash closes
+    /// within itself, while seq stays a global timeline (a CONN record's
+    /// seq locates it among all records). Gaps inside one series are by
+    /// design; verify enforces per-series strict monotonicity + chain
+    /// linkage instead of +1 continuity.
+    seq_counter: Arc<Mutex<u64>>,
     conn_counter: Arc<Mutex<u64>>,
     conn_reject_counter: Arc<Mutex<u64>>,
     /// Disk watermark guard: stop writing below this pct free (None=off)
@@ -82,11 +101,21 @@ impl AuditEngine {
         let sink_probe = LocalSink::new(SinkConfig {
             dir: dir.clone(), max_file_mb: config.max_file_mb,
             retention_files: config.retention_files, retention_policy: config.retention_policy,
+            prefix: "audit-",
         })?;
         let (resume_seq, resume_prev) = resume_point(&sink_probe);
         let chain = new_chain(&config, &dir, resume_seq, resume_prev)?;
         let sink = sink_probe;
         let count = sink.existing_record_count();
+        let conn_sink_probe = LocalSink::new(SinkConfig {
+            dir: dir.clone(), max_file_mb: config.max_file_mb,
+            retention_files: config.conn_retention_files, retention_policy: config.conn_retention_policy,
+            prefix: "conn-",
+        })?;
+        let (c_resume_seq, c_resume_prev) = resume_point(&conn_sink_probe);
+        let conn_chain = new_chain(&config, &dir, c_resume_seq, c_resume_prev)?;
+        let conn_count = conn_sink_probe.existing_record_count();
+        let seq_start = resume_seq.max(c_resume_seq);
         // BridgeSink: NATS publishing via nats_rw extension (no direct connection)
         let bridge_sink = if config.nats_secret_name.is_some() {
             let sn = config.nats_secret_name.clone().unwrap_or_default();
@@ -97,8 +126,13 @@ impl AuditEngine {
             chain: Arc::new(Mutex::new(Some(chain))),
             sink: Arc::new(Mutex::new(Some(sink))),
             nats_sink: Arc::new(Mutex::new(bridge_sink)),
+            conn_chain: Arc::new(Mutex::new(Some(conn_chain))),
+            conn_sink: Arc::new(Mutex::new(Some(conn_sink_probe))),
             record_count: Arc::new(Mutex::new(count)),
+            conn_record_count: Arc::new(Mutex::new(conn_count)),
             anchor_counter: Arc::new(Mutex::new(0)),
+            conn_anchor_counter: Arc::new(Mutex::new(0)),
+            seq_counter: Arc::new(Mutex::new(seq_start)),
             conn_counter: Arc::new(Mutex::new(0)),
             conn_reject_counter: Arc::new(Mutex::new(0)),
             disk_free_pct: Arc::new(Mutex::new(None)),
@@ -109,7 +143,10 @@ impl AuditEngine {
         Self {
             config: self.config.clone(), chain: self.chain.clone(),
             sink: self.sink.clone(), nats_sink: self.nats_sink.clone(),
-            record_count: self.record_count.clone(), anchor_counter: self.anchor_counter.clone(),
+            conn_chain: self.conn_chain.clone(), conn_sink: self.conn_sink.clone(),
+            record_count: self.record_count.clone(), conn_record_count: self.conn_record_count.clone(),
+            anchor_counter: self.anchor_counter.clone(), conn_anchor_counter: self.conn_anchor_counter.clone(),
+            seq_counter: self.seq_counter.clone(),
             conn_counter: self.conn_counter.clone(), conn_reject_counter: self.conn_reject_counter.clone(),
             disk_free_pct: self.disk_free_pct.clone(),
         }
@@ -118,48 +155,85 @@ impl AuditEngine {
     pub fn set_output_dir(&self, path: &str) -> i32 {
         let dir = std::path::PathBuf::from(path);
         if let Err(_) = std::fs::create_dir_all(&dir) { return -1; }
-        let (mb, rf, rp) = {
+        let (mb, rf, rp, crf, crp, cfg_snap) = {
             let cfg = self.config.lock().unwrap();
-            (cfg.max_file_mb, cfg.retention_files, cfg.retention_policy)
+            (cfg.max_file_mb, cfg.retention_files, cfg.retention_policy.clone(),
+             cfg.conn_retention_files, cfg.conn_retention_policy.clone(), cfg.clone())
         };
-        // Lock order MUST match emit_atomic: chain → sink → dir flock.
-        // Acquiring the flock FIRST deadlocks against a consumer that
-        // holds the engine locks mid-emit and waits for the same flock
-        // (proven on linux: SET sql_audit_path while the consumer was
-        // appending into the target dir).
-        // The R3 invariant is preserved — and strengthened: with the
-        // engine locks held, our own consumer cannot start an append
-        // between LocalSink::new's torn-tail truncate and the swap at all;
-        // the flock still serializes against OTHER PROCESSES across the
-        // truncate→swap window.
-        let cfg = self.config.lock().unwrap().clone();
-        let mut chain_g = self.chain.lock().unwrap();
-        let mut sink_g = self.sink.lock().unwrap();
-        let _dlock = crate::sink_local::DirLock::acquire(&dir);
-        match LocalSink::new(SinkConfig { dir: dir.clone(), max_file_mb: mb, retention_files: rf, retention_policy: rp }) {
-            Ok(sk) => {
-                let (resume_seq, resume_prev) = resume_point(&sk);
-                // Resume chain from existing records (prevents seq collision on path switch)
-                match new_chain(&cfg, &dir, resume_seq, resume_prev) {
-                    Ok(ch) => {
-                        let c = sk.existing_record_count();
-                        // Swap under the already-held locks (same order as
-                        // emit_atomic) so a concurrent writer can never pair
-                        // the new chain with the old sink.
-                        *chain_g = Some(ch);
-                        *sink_g = Some(sk);
-                        *self.record_count.lock().unwrap() = c;
-                        0
+        // Series re-init, one series at a time (no cross-series nested
+        // locking; per-series order chain→sink→flock matches emit_at).
+        // R3 invariant per series: engine locks held => our own consumer
+        // cannot append between LocalSink::new's torn-tail truncate and the
+        // swap; the flock serializes against OTHER PROCESSES.
+        let mut max_tail: u64 = 0;
+        // --- S series ---
+        {
+            let mut chain_g = self.chain.lock().unwrap();
+            let mut sink_g = self.sink.lock().unwrap();
+            let _dlock = crate::sink_local::DirLock::acquire(&dir);
+            match LocalSink::new(SinkConfig { dir: dir.clone(), max_file_mb: mb,
+                                              retention_files: rf, retention_policy: rp,
+                                              prefix: "audit-" }) {
+                Ok(sk) => {
+                    let (rs, rp2) = resume_point(&sk);
+                    max_tail = max_tail.max(rs);
+                    match new_chain(&cfg_snap, &dir, rs, rp2) {
+                        Ok(ch) => {
+                            let c = sk.existing_record_count();
+                            *chain_g = Some(ch);
+                            *sink_g = Some(sk);
+                            // re-apply the disk watermark guard after the swap
+                            let dfg = *self.disk_free_pct.lock().unwrap();
+                            if let Some(sk2) = sink_g.as_mut() { sk2.set_disk_free_pct(dfg); }
+                            *self.record_count.lock().unwrap() = c;
+                        }
+                        Err(e) => { eprintln!("sql_audit: S-series chain init failed: {}", e); return -1; }
                     }
-                    Err(_) => -1
                 }
+                Err(e) => { eprintln!("sql_audit: S-series sink init failed: {}", e); return -1; },
             }
-            Err(_) => -1
         }
+        // --- C series ---
+        {
+            let mut chain_g = self.conn_chain.lock().unwrap();
+            let mut sink_g = self.conn_sink.lock().unwrap();
+            let _dlock = crate::sink_local::DirLock::acquire(&dir);
+            match LocalSink::new(SinkConfig { dir: dir.clone(), max_file_mb: mb,
+                                              retention_files: crf, retention_policy: crp,
+                                              prefix: "conn-" }) {
+                Ok(sk) => {
+                    let (rs, rp2) = resume_point(&sk);
+                    max_tail = max_tail.max(rs);
+                    match new_chain(&cfg_snap, &dir, rs, rp2) {
+                        Ok(ch) => {
+                            let c = sk.existing_record_count();
+                            *chain_g = Some(ch);
+                            *sink_g = Some(sk);
+                            // disk guard applies to both sinks
+                            let dfg = *self.disk_free_pct.lock().unwrap();
+                            if let Some(sk2) = sink_g.as_mut() { sk2.set_disk_free_pct(dfg); }
+                            *self.conn_record_count.lock().unwrap() = c;
+                        }
+                        Err(e) => { eprintln!("sql_audit: C-series chain init failed: {}", e); return -1; }
+                    }
+                }
+                Err(e) => { eprintln!("sql_audit: C-series sink init failed: {}", e); return -1; },
+            }
+        }
+        // Global seq ADOPTS the highest tail (cross-process advances) but
+        // never moves backward — in-flight records must not reuse numbers.
+        {
+            let mut sc = self.seq_counter.lock().unwrap();
+            if *sc < max_tail { *sc = max_tail; }
+        }
+        eprintln!("sql_audit: path switched to {} (seq->{})", dir.display(), max_tail);
+        0
     }
 
     pub fn set_max_file_mb(&self, mb: u64) {
+        // rotation size is shared by BOTH series (only retention differs)
         if let Some(s) = self.sink.lock().unwrap().as_mut() { s.set_max_file_mb(mb); }
+        if let Some(s) = self.conn_sink.lock().unwrap().as_mut() { s.set_max_file_mb(mb); }
     }
     pub fn set_retention_files(&self, c: usize) {
         if let Some(s) = self.sink.lock().unwrap().as_mut() { s.set_retention_files(c); }
@@ -251,8 +325,23 @@ impl AuditEngine {
     pub fn record_count(&self) -> i64 { *self.record_count.lock().unwrap() as i64 }
 
     pub fn verify_chain(&self, head_out: Option<&mut [u8]>,
-                        mut window_start_out: Option<&mut i64>,
+                        window_start_out: Option<&mut i64>,
                         disk_total_out: Option<&mut i64>) -> i64 {
+        self.verify_series("audit-", head_out, window_start_out, disk_total_out)
+    }
+
+    /// C-series (CONN) verify: walks conn-*.jsonl and checks the CONN chain
+    /// independently — pruning audit-* files must never affect this result
+    /// and vice versa.
+    pub fn verify_chain_conn(&self, head_out: Option<&mut [u8]>,
+                             window_start_out: Option<&mut i64>,
+                             disk_total_out: Option<&mut i64>) -> i64 {
+        self.verify_series("conn-", head_out, window_start_out, disk_total_out)
+    }
+
+    fn verify_series(&self, prefix: &str, head_out: Option<&mut [u8]>,
+                     mut window_start_out: Option<&mut i64>,
+                     disk_total_out: Option<&mut i64>) -> i64 {
         // Short locks only (emit_atomic holds chain→sink nested; never nest
         // them the other way here, and never read files under a lock — a
         // multi-GB verify must not stall the consumer thread).
@@ -269,14 +358,14 @@ impl AuditEngine {
         let dk = match resolve_key(&dir, key_path.as_deref()) { Ok(k) => k, Err(_) => return -2 };
         if dk.key_bytes() != ckb { return -1; }
         let records = {
-            let mut attempt = match crate::sink_local::LocalSink::read_records_in_dir(&dir) {
+            let mut attempt = match crate::sink_local::LocalSink::read_records_in_dir_prefixed(&dir, prefix) {
                 Ok(r) => r, Err(_) => return -2,
             };
             // A listed file vanished mid-walk (prune racing verify): re-read
             // once so the policy-pruned prefix converges to a clean window.
             // A gap that survives a stable re-read is a real deletion.
             if attempt.1 > 0 {
-                attempt = match crate::sink_local::LocalSink::read_records_in_dir(&dir) {
+                attempt = match crate::sink_local::LocalSink::read_records_in_dir_prefixed(&dir, prefix) {
                     Ok(r) => r, Err(_) => return -2,
                 };
             }
@@ -303,11 +392,13 @@ impl AuditEngine {
             let vd = rec.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
             let eh = rec.get("entry_hmac").and_then(|v| v.as_str()).unwrap_or("");
             let sp = rec.get("prev_hash").and_then(|v| v.as_str()).unwrap_or("");
-            // seq continuity WITHIN the retained window: a gap means a record
-            // was lost (power-loss torn write truncated at open) or deleted.
-            // Without this check the loss was silent (verify said ok).
+            // seq STRICT MONOTONICITY within the series: the global seq is
+            // shared with the other series (gaps by design), so +1
+            // continuity no longer holds; a non-increasing seq is a
+            // replay/dup and breaks the timeline. Pure deletions are caught
+            // by the prev_hash linkage below.
             if let Some(ls) = last_seq {
-                if seq != ls + 1 { return seq as i64; }
+                if seq <= ls { return seq as i64; }
             }
             if let Some(expected) = &prev {
                 if sp != expected.as_str() { return seq as i64; }
@@ -372,24 +463,32 @@ impl AuditEngine {
     /// NATS publish (fire-and-forget) happens after, without the chain lock.
     /// Returns true when the record reached the local sink (or, in nats-only
     /// mode, was queued to NATS).
-    fn emit_atomic<F>(&self, ts: i64, record_type: &str, verdict: &str,
-                      hash_field: &str, mk_record: F) -> bool
+    fn emit_at<F>(&self, conn: bool, ts: i64, record_type: &str, verdict: &str,
+                   hash_field: &str, mk_record: F) -> bool
     where F: FnOnce(u64, String, String) -> serde_json::Value {
         let (mode, subj, principal) = {
             let cfg = self.config.lock().unwrap();
             (cfg.mode.clone(), cfg.nats_subject.clone(), cfg.principal.clone())
         };
         if mode == AuditMode::Off { return false; }
+        let (chain_arc, sink_arc, counter_arc) = if conn {
+            (self.conn_chain.clone(), self.conn_sink.clone(), self.conn_record_count.clone())
+        } else {
+            (self.chain.clone(), self.sink.clone(), self.record_count.clone())
+        };
+        let prefix: &str = if conn { "conn-" } else { "audit-" };
+        let subj = if conn { format!("{}.conn", subj) } else { subj };
 
         if mode == AuditMode::Nats {
             // nats-only via bridge: publish through nats_rw; if degraded,
             // fall back to local file so the record is never silently lost
             let line = {
-                let mut chain_g = self.chain.lock().unwrap();
+                let mut chain_g = chain_arc.lock().unwrap();
                 match chain_g.as_mut() {
                     Some(c) => {
                         let prev = c.chain_head().to_string();
-                        let (seq, hmac) = c.build_entry(ts, record_type, &principal, verdict, hash_field);
+                        let seq = self.next_seq(c.seq());
+                        let (_, hmac) = c.seal_entry(seq, ts, record_type, &principal, verdict, hash_field);
                         serde_json::to_string(&mk_record(seq, prev, hmac)).unwrap_or_default()
                     }
                     None => return false,
@@ -401,9 +500,9 @@ impl AuditEngine {
                 .unwrap_or(false);
             if !pub_count {
                 // Degraded: write local fallback (fixes A1 silent data loss)
-                let mut sink_g = self.sink.lock().unwrap();
-                if let Some(s) = sink_g.as_mut() { s.append(&line); }
-                *self.record_count.lock().unwrap() += 1;
+                let mut sink_g = sink_arc.lock().unwrap();
+                if let Some(sk) = sink_g.as_mut() { sk.append(&line); }
+                *counter_arc.lock().unwrap() += 1;
             }
             return true;
         }
@@ -411,38 +510,42 @@ impl AuditEngine {
         // Local / Both: chain advance + disk append must be atomic.
         // Cross-process: hold the dir flock across tail-rebase + build +
         // append so multiple OS processes sharing one audit dir keep the
-        // chain linear instead of forking it.
+        // chain linear instead of forking it. Lock order chain→sink→flock
+        // matches set_output_dir.
         let (line, written) = {
-            let mut chain_g = self.chain.lock().unwrap();
+            let mut chain_g = chain_arc.lock().unwrap();
             let c = match chain_g.as_mut() { Some(c) => c, None => return false };
-            let mut sink_g = self.sink.lock().unwrap();
-            let dir = match sink_g.as_ref() { Some(s) => s.dir().to_path_buf(), None => return false };
+            let mut sink_g = sink_arc.lock().unwrap();
+            let dir = match sink_g.as_ref() { Some(sk) => sk.dir().to_path_buf(), None => return false };
             let dlock = crate::sink_local::DirLock::acquire(&dir);
-            if let Some((tseq, thead)) = LocalSink::read_tail(&dir) {
+            if let Some((tseq, thead)) = LocalSink::read_tail_prefixed(&dir, prefix) {
                 let stale = tseq > c.seq() || (tseq == c.seq() && thead != c.chain_head());
                 if stale {
                     c.rebase(tseq, thead);
                     // also follow the disk tail's FILE: another process may
                     // have rotated under us (records must land in the file
                     // the reader expects by name order)
-                    if let Some(s) = sink_g.as_mut() { s.reopen_tail(); }
+                    if let Some(sk) = sink_g.as_mut() { sk.reopen_tail(); }
                 }
             }
             let saved_seq = c.seq();
             let saved_head = c.chain_head().to_string();
             let prev = saved_head.clone();
-            let (seq, hmac) = c.build_entry(ts, record_type, &principal, verdict, hash_field);
+            let seq = self.next_seq(c.seq());
+            let (_, hmac) = c.seal_entry(seq, ts, record_type, &principal, verdict, hash_field);
             let record = mk_record(seq, prev, hmac);
             let line = serde_json::to_string(&record).unwrap_or_default();
-            let ok = sink_g.as_mut().map(|s| s.append(&line)).unwrap_or(false);
+            let ok = sink_g.as_mut().map(|sk| sk.append(&line)).unwrap_or(false);
             if !ok {
-                if let Some(c) = chain_g.as_mut() { c.rollback(saved_seq, saved_head); }
+                if let Some(cc) = chain_g.as_mut() { cc.rollback(saved_seq, saved_head); }
+                // global seq NOT rolled back: gaps are legal (shared counter);
+                // the seal is undone by the chain rollback above.
             }
             drop(dlock);
             (line, ok)
         };
         if written {
-            *self.record_count.lock().unwrap() += 1;
+            *counter_arc.lock().unwrap() += 1;
             if mode == AuditMode::Both {
                 let bridge = self.nats_sink.lock().unwrap();
                 if let Some(b) = bridge.as_ref() { b.publish(&subj, &line); }
@@ -451,12 +554,33 @@ impl AuditEngine {
         written
     }
 
+    /// Compatibility name for the S-series path.
+    fn emit_atomic<F>(&self, ts: i64, record_type: &str, verdict: &str,
+                      hash_field: &str, mk_record: F) -> bool
+    where F: FnOnce(u64, String, String) -> serde_json::Value {
+        self.emit_at(false, ts, record_type, verdict, hash_field, mk_record)
+    }
+
+    /// Allocate the next global seq. `chain_seq` is the series chain's
+    /// CURRENT seq (post-rebase) — the counter converges to it before
+    /// allocating so a cross-process writer's advance (seen via the disk
+    /// tail rebase) is adopted instead of collided with. The counter NEVER
+    /// moves backward: resetting it to a fresh dir's tail reused numbers
+    /// for in-flight records and leaked them across dirs (proven:
+    /// A->B->A switch put old-dir records into B with seq 1..n).
+    fn next_seq(&self, chain_seq: u64) -> u64 {
+        let mut sc = self.seq_counter.lock().unwrap();
+        if *sc < chain_seq { *sc = chain_seq; }
+        *sc += 1;
+        *sc
+    }
+
     pub fn process_message(&self, msg: CaptureMsg) {
         let qs = sha256_hex(&msg.query);
         let qstr = String::from_utf8_lossy(&msg.query).to_string();
         let written = self.emit_atomic(msg.ts_ms, "STMT", "PASS", &qs, |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 5, "ts_ms": msg.ts_ms,
+                "seq": seq, "schema_ver": 6, "ts_ms": msg.ts_ms,
                 "record_type": "STMT", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": self.config.lock().unwrap().principal,
                 "verdict": "PASS", "query_sha256": qs,
@@ -541,9 +665,9 @@ impl AuditEngine {
         };
 
         let fp_ref = fp.clone();
-        let written = self.emit_atomic(ts, "CONN", authn_result, &fp_ref, move |seq, prev, hmac| {
+        let written = self.emit_at(true, ts, "CONN", authn_result, &fp_ref, move |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 5, "ts_ms": ts,
+                "seq": seq, "schema_ver": 6, "ts_ms": ts,
                 "record_type": "CONN", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": principal,
                 "conn_id": conn_id, "event": event,
@@ -553,7 +677,24 @@ impl AuditEngine {
                 "sub_sha256": sub_sha256, "azp": azp,
             })
         });
-        if written { *self.conn_counter.lock().unwrap() += 1; }
+        if written {
+            *self.conn_counter.lock().unwrap() += 1;
+            // C-series anchor: %100 of conn records, on <subject>.conn.anchor
+            let should = { let mut ac = self.conn_anchor_counter.lock().unwrap(); *ac += 1; *ac % 100 == 0 };
+            if should {
+                let (mode, subj) = {
+                    let cfg = self.config.lock().unwrap();
+                    (cfg.mode.clone(), cfg.nats_subject.clone())
+                };
+                if mode == AuditMode::Nats || mode == AuditMode::Both {
+                    let head = self.conn_chain.lock().unwrap().as_ref().map(|c| c.chain_head().to_string()).unwrap_or_default();
+                    let seq_now = self.conn_chain.lock().unwrap().as_ref().map(|c| c.seq()).unwrap_or(0);
+                    let anchor_subject = format!("{}.conn.anchor", subj);
+                    let bridge = self.nats_sink.lock().unwrap();
+                    if let Some(b) = bridge.as_ref() { b.publish_anchor(&anchor_subject, &head, seq_now); }
+                }
+            }
+        }
     }
 
     pub fn capture_with_conn(&self, conn_id: &str, query: &[u8]) {
@@ -562,7 +703,7 @@ impl AuditEngine {
         let ts = now_ms(); // capture once: HMAC and stored ts_ms must match
         let _ = self.emit_atomic(ts, "STMT", "PASS", &qs, |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 5, "ts_ms": ts,
+                "seq": seq, "schema_ver": 6, "ts_ms": ts,
                 "record_type": "STMT", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": self.config.lock().unwrap().principal,
                 "verdict": "PASS", "query_sha256": qs,
@@ -572,6 +713,26 @@ impl AuditEngine {
         });
     }
 
+    /// C-series retention: independent of the S-series budget.
+    pub fn set_conn_retention_files(&self, count: usize) {
+        self.config.lock().unwrap().conn_retention_files = count;
+        if let Some(sk) = self.conn_sink.lock().unwrap().as_mut() { sk.set_retention_files(count); }
+    }
+    pub fn set_conn_retention_policy(&self, halt: bool) {
+        let pol = if halt { RetentionPolicy::Halt } else { RetentionPolicy::Prune };
+        self.config.lock().unwrap().conn_retention_policy = pol;
+        if let Some(sk) = self.conn_sink.lock().unwrap().as_mut() { sk.set_retention_policy(pol); }
+    }
+    pub fn conn_series_records(&self) -> i64 {
+        self.conn_sink.lock().unwrap().as_ref().map(|sk| sk.existing_record_count() as i64).unwrap_or(0)
+    }
+    pub fn conn_file_count(&self) -> i64 {
+        self.conn_sink.lock().unwrap().as_ref().map(|sk| sk.file_count()).unwrap_or(0)
+    }
+    pub fn conn_is_halted(&self) -> bool {
+        self.conn_sink.lock().unwrap().as_ref().map(|sk| sk.is_halted()).unwrap_or(false)
+    }
+    pub fn conn_record_total(&self) -> i64 { *self.conn_record_count.lock().unwrap() as i64 }
     pub fn conn_count(&self) -> i64 { *self.conn_counter.lock().unwrap() as i64 }
     pub fn conn_reject_count(&self) -> i64 { *self.conn_reject_counter.lock().unwrap() as i64 }
 
@@ -581,11 +742,18 @@ impl AuditEngine {
         *self.disk_free_pct.lock().unwrap() = val;
         // Propagate to the local sink (rotate() checks this field);
         // disabling the guard also releases a disk-guard halt
-        let mut sink_g = self.sink.lock().unwrap();
-        if let Some(s) = sink_g.as_mut() {
-            s.set_disk_free_pct(val);
-            if val.is_none() {
-                s.set_disk_guard_released();
+        {
+            let mut sink_g = self.sink.lock().unwrap();
+            if let Some(s) = sink_g.as_mut() {
+                s.set_disk_free_pct(val);
+                if val.is_none() { s.set_disk_guard_released(); }
+            }
+        }
+        {
+            let mut sink_g = self.conn_sink.lock().unwrap();
+            if let Some(s) = sink_g.as_mut() {
+                s.set_disk_free_pct(val);
+                if val.is_none() { s.set_disk_guard_released(); }
             }
         }
     }
@@ -610,7 +778,7 @@ impl AuditEngine {
         let principal = self.config.lock().unwrap().principal.clone();
         let _ = self.emit_atomic(ts, "SYS", "INFO", &ds_ref, move |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 5, "ts_ms": ts,
+                "seq": seq, "schema_ver": 6, "ts_ms": ts,
                 "record_type": "SYS", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": principal,
                 "verdict": "INFO", "event_type": et, "detail": dt, "detail_sha256": ds,
