@@ -1,7 +1,7 @@
 extension:
   name: sql_audit
   description: "Full-statement SQL auditing with a tamper-evident hash chain: HMAC-chained STMT/CONN/SYS records to local rotating JSONL and/or NATS (published via the nats_rw extension), client attribution via quack hook takeover with faithful delegation and auto-rechain"
-  version: 2.0.0
+  version: 2.0.1
   language: C++
   build: cmake
   license: BSL 1.1
@@ -58,8 +58,11 @@ docs:
       v2.0: NATS publishing goes through the nats_rw extension (TLS/mTLS,
       connection pooling, async-nats). When NATS is unavailable, audit
       records automatically fall back to local files (Degraded mode, no
-      silent data loss) with 30s retry recovery. Periodic chain-head
-      anchor messages on `<subject>.anchor` for cross-end tamper evidence.
+      silent data loss) with 30s retry recovery. Records larger than the
+      server's max_payload are transparently segmented into SQLASEG1
+      binary frames (tools/sql_audit_sub.py reassembles). Periodic
+      chain-head anchor messages on `<subject>.anchor` for cross-end
+      tamper evidence.
       Credentials via `CREATE SECRET (TYPE nats_rw, ...)` — the same
       secret type nats_rw users already know.
     - **Multi-process safe**: writers take a per-directory flock and rebase
@@ -80,5 +83,5 @@ docs:
     (tools/sql_audit_sub.py `--reconcile`); C08-C12 connection fields
     (client ip/host, version/platform) need upstream quack callback changes.
 
-    Tests: 64-case main suite + 26-case real-Keycloak integration suite in
+    Tests: 65-case main suite + 26-case real-Keycloak integration suite in
     the repo's `tests/` directory.

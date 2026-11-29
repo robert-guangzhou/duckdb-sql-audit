@@ -8,7 +8,11 @@ EXT = os.environ.get("SQL_AUDIT_EXT",
     "/home/xiehq/quack-verify/duckdb-sql-audit/build/release/extension/sql_audit/sql_audit.duckdb_extension")
 ACL = os.environ.get("SQL_AUDIT_ACL",
     "/home/xiehq/quack-verify/build/duckdb-acl/build/release/extension/acl/acl.duckdb_extension")
-AUDIT_DIR = os.environ.get("SQL_AUDIT_DIR", "/root/.duckdb/sql_audit")
+NATSRW = os.environ.get("SQL_AUDIT_NATSRW_EXT",
+    "/home/xiehq/quack-verify/duckdb-nats-rw/build/release/extension/nats_rw/nats_rw.duckdb_extension")
+DROOT = os.environ.get("SQL_AUDIT_DROOT", "/root/.duckdb")
+AUDIT_DIR = os.environ.get("SQL_AUDIT_DIR", DROOT + "/sql_audit")
+SUBTOOL = os.environ.get("SQL_AUDIT_SUB", "/tmp/sql_audit_sub.py")
 
 R = {}
 def verdict(tid, ok, note):
@@ -22,6 +26,30 @@ def fresh(audit=True, acl=False):
     if acl: c.execute("LOAD '%s'" % ACL)
     if audit: c.execute("LOAD '%s'" % EXT)
     return c
+
+def nats_on(c, url, secret="natstest"):
+    # v2.0: the NATS endpoint lives in an nats_rw SECRET (URL inside), not
+    # in the removed URL setting. A NEW secret name re-fires the secret
+    # callback -> fresh Connected sink (bypasses the 30s Degraded retry
+    # cooldown), so reconnect sites pass a distinct name.
+    assert NATSRW and os.path.exists(NATSRW), "nats_rw ext not found: %r" % NATSRW
+    c.execute("LOAD '%s'" % NATSRW)
+    c.execute("CREATE OR REPLACE SECRET %s (TYPE nats_rw, URL '%s')" % (secret, url))
+    c.execute("SET GLOBAL sql_audit_nats_secret_name='%s'" % secret)
+    c.execute("SET GLOBAL sql_audit_nats_rw_path='%s'" % NATSRW)  # bridge self-LOAD, deterministic
+
+def drain(timeout=15):
+    """Wait until the global consumer queue is empty (pending == 0)."""
+    c = fresh()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        h = c.execute("SELECT * FROM sql_audit_health()").fetchone()
+        if h[2] == 0:
+            c.close()
+            return True
+        time.sleep(0.3)
+    c.close()
+    return False
 
 def get_records(d=AUDIT_DIR):
     if not os.path.exists(d): return []
@@ -41,8 +69,9 @@ log("=" * 70)
 
 # === G1: Basic (Phase 1) ===
 log("\n--- G1: Basic Capture ---")
-os.system("rm -rf %s" % AUDIT_DIR)
+shutil.rmtree(AUDIT_DIR, ignore_errors=True)
 c = fresh()
+c.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)  # explicit: default dir differs per-host
 for sql in ["SELECT 1","CREATE TABLE t(a INT)","INSERT INTO t VALUES (1)","UPDATE t SET a=2",
             "DELETE FROM t","SET VARIABLE v=1","BEGIN","COMMIT","DROP TABLE t",
             "EXPLAIN SELECT 1","PRAGMA version"]:
@@ -74,6 +103,7 @@ c3.close()
 
 # === G2: Chain (Phase 2a) ===
 log("\n--- G2: Hash Chain ---")
+time.sleep(1.0)  # drain: local writes are async (consumer thread)
 recs = get_records()
 verdict("G2-file", len(recs) >= 100, "records=%d" % len(recs))
 if recs:
@@ -113,14 +143,15 @@ c5.close()
 # Splice attack on a scratch COPY of the audit dir (live dir never mutated):
 # delete a middle record and rewire the successor's prev_hash to skip it.
 # MUST be detected now that prev_hash is covered by the entry HMAC.
-SPL = "/root/.duckdb/sql_audit_splice"
+SPL = DROOT + "/sql_audit_splice"
+drain()
 shutil.rmtree(SPL, ignore_errors=True)
 shutil.copytree(AUDIT_DIR, SPL)
 cs = fresh()
 cs.execute("SET GLOBAL sql_audit_path='%s'" % SPL)
 fp_s = os.path.join(SPL, "audit-000001.jsonl")
-lines_s = [l for l in open(fp_s).read().strip().split("\n") if l.strip()]
-recs_s = [json.loads(l) for l in lines_s]
+# records may span several rotated files: flatten all of them
+recs_s = get_records(SPL)
 mid = len(recs_s) // 2
 victim = recs_s[mid]
 succ = [r for r in recs_s if r["seq"] == victim["seq"] + 1]
@@ -133,19 +164,24 @@ if succ and prev_rec:
         if r["seq"] == victim["seq"] + 1:
             r["prev_hash"] = prev_rec[0]["entry_hmac"]
         out.append(json.dumps(r))
+    for fn in os.listdir(SPL):
+        if fn.endswith(".jsonl"):
+            os.remove(os.path.join(SPL, fn))
     open(fp_s, "w").write("\n".join(out) + "\n")
     vsp = cs.execute("SELECT * FROM sql_audit_verify()").fetchone()
     verdict("G2-splice", vsp[0] == False and vsp[1] > 0,
             "splice detected: first_bad=%d" % vsp[1])
 else:
-    verdict("G2-splice", False, "not enough records to splice")
+    verdict("G2-splice", False,
+            "not enough records to splice (recs=%d mid=%d victim_seq=%s)" % (
+                len(recs_s), len(recs_s) // 2, recs_s[len(recs_s)//2].get("seq") if recs_s else None))
 cs.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
 cs.close()
 shutil.rmtree(SPL, ignore_errors=True)
 
 # === G3: Rotation (Phase 2b) — using persistent sub-dir ===
 log("\n--- G3: Rotation ---")
-ROT_DIR = "/root/.duckdb/sql_audit_rot"
+ROT_DIR = DROOT + "/sql_audit_rot"
 shutil.rmtree(ROT_DIR, ignore_errors=True); os.makedirs(ROT_DIR)
 c19 = fresh()
 c19.execute("SET GLOBAL sql_audit_path='%s'" % ROT_DIR)
@@ -179,7 +215,7 @@ verdict("G3-reset", True, "path reset to default")
 
 # === G3b: prune ACTUALLY deletes files, verify must survive (segment head) ===
 log("\n--- G3b: Prune deletion + segment verify ---")
-PRU = "/root/.duckdb/sql_audit_prune"
+PRU = DROOT + "/sql_audit_prune"
 shutil.rmtree(PRU, ignore_errors=True)
 cp = fresh()
 cp.execute("SET GLOBAL sql_audit_path='%s'" % PRU)
@@ -201,7 +237,7 @@ c_rst2.close()
 
 # === G3c: halt then release — chain must stay intact (ghost-seq rollback) ===
 log("\n--- G3c: Halt release chain integrity ---")
-HLT = "/root/.duckdb/sql_audit_halt"
+HLT = DROOT + "/sql_audit_halt"
 shutil.rmtree(HLT, ignore_errors=True)
 ch = fresh()
 ch.execute("SET GLOBAL sql_audit_path='%s'" % HLT)
@@ -230,11 +266,11 @@ c_rst3.close()
 # === G4: NATS (Phase 3) ===
 log("\n--- G4: NATS ---")
 c9 = fresh()
-c9.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(c9, 'nats://localhost:4222')
 c9.execute("SET GLOBAL sql_audit_nats_subject='sqlaudit.final'")
 c9.execute("SET GLOBAL sql_audit_mode='both'")
 for i in range(20): c9.execute("SELECT %d" % i)
-time.sleep(2.0)
+time.sleep(4.0)  # v2 bridge: one SQL roundtrip per record (v1 was raw TCP)
 h9 = c9.execute("SELECT * FROM sql_audit_health()").fetchone()
 verdict("G4-local", h9[3] >= 20, "local=%d" % h9[3])
 verdict("G4-nats", h9[6] >= 20, "nats_pub=%d" % h9[6])
@@ -253,30 +289,35 @@ time.sleep(2.0)
 h_back = c9.execute("SELECT * FROM sql_audit_health()").fetchone()
 verdict("G4-back", h_back[3] > h_off[3], "back %d->%d" % (h_off[3], h_back[3]))
 
-# NATS unreachable
-c9.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:19999'")
+# NATS unreachable: dead URL in the secret -> publish fails -> Degraded +
+# local fallback. mode=both so publishing is actually attempted here.
+nats_on(c9, 'nats://localhost:19999')
+c9.execute("SET GLOBAL sql_audit_mode='both'")
 for i in range(5): c9.execute("SELECT %d" % (850+i))
 time.sleep(3.0)
 h_unreach = c9.execute("SELECT * FROM sql_audit_health()").fetchone()
 verdict("G4-unreach", h_unreach[3] > h_back[3], "local cont: %d->%d" % (h_back[3], h_unreach[3]))
+verdict("G4-degraded", h_unreach[7] >= 1 and h_unreach[6] == 0,
+        "degraded: errors=%d (>=1), fresh-sink pubs=%d (==0: all fell back)" % (h_unreach[7], h_unreach[6]))
 
-# Reconnect (must also set mode back to 'both' for NATS publishing)
-c9.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+# Reconnect: NEW secret name re-fires the callback -> fresh Connected sink
+nats_on(c9, 'nats://localhost:4222', secret="natstest2")
 c9.execute("SET GLOBAL sql_audit_mode='both'")
 for i in range(5): c9.execute("SELECT %d" % (700+i))
 time.sleep(2.0)
 h_re = c9.execute("SELECT * FROM sql_audit_health()").fetchone()
-verdict("G4-reconnect", h_re[6] > 0, "nats resumed: pub=%d (>0)" % h_re[6])
+verdict("G4-reconnect", h_re[6] - h_unreach[6] >= 5,
+        "nats resumed: +%d (>=5)" % (h_re[6] - h_unreach[6]))
 c9.close()
 
 # Anchor
 c11 = fresh()
-c11.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(c11, 'nats://localhost:4222')
 c11.execute("SET GLOBAL sql_audit_nats_subject='sqlaudit.final_anchor'")
 c11.execute("SET GLOBAL sql_audit_mode='both'")
 h11_pre = c11.execute("SELECT * FROM sql_audit_health()").fetchone()[6]
 for i in range(150): c11.execute("SELECT %d" % i)
-time.sleep(2.0)
+time.sleep(6.0)
 h11 = c11.execute("SELECT * FROM sql_audit_health()").fetchone()
 verdict("G4-anchor", h11[6] - h11_pre >= 151,
         "pub delta=%d (>=151: 150 stmts + anchor)" % (h11[6] - h11_pre))
@@ -459,7 +500,7 @@ c8.close()
 
 # === G9: Crash / oversize / large-tail resilience ===
 log("\n--- G9: Crash & oversize ---")
-TRN = "/root/.duckdb/sql_audit_torn"
+TRN = DROOT + "/sql_audit_torn"
 shutil.rmtree(TRN, ignore_errors=True)
 ct = fresh()
 ct.execute("SET GLOBAL sql_audit_path='%s'" % TRN)
@@ -499,11 +540,11 @@ c_rst4.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
 c_rst4.close()
 
 # 2MB statement must not kill the NATS connection (segmented publish)
-BIGD = "/root/.duckdb/sql_audit_big"
+BIGD = DROOT + "/sql_audit_big"
 shutil.rmtree(BIGD, ignore_errors=True)
 cb = fresh()
 cb.execute("SET GLOBAL sql_audit_path='%s'" % BIGD)
-cb.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(cb, 'nats://localhost:4222')
 cb.execute("SET GLOBAL sql_audit_nats_subject='sqlaudit.bigtest'")
 cb.execute("SET GLOBAL sql_audit_mode='both'")
 cb.execute("SELECT 1")
@@ -526,7 +567,7 @@ c_rst5.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
 c_rst5.close()
 
 # large-record tail + cross-process rebase: A(big) -> B(big) -> A(small)
-LTD = "/root/.duckdb/sql_audit_ltail"
+LTD = DROOT + "/sql_audit_ltail"
 shutil.rmtree(LTD, ignore_errors=True)
 lt_code = (
     "import duckdb, time, sys\n"
@@ -582,21 +623,20 @@ def _recv_payload(s, f, want=1, timeout=3.0):
     return out
 
 # G10-seg: 2MB statement -> SQLASEG1 frames -> reassemble -> match local record
-SEG_D = "/root/.duckdb/sql_audit_seg"
+SEG_D = DROOT + "/sql_audit_seg"
 shutil.rmtree(SEG_D, ignore_errors=True)
 cseg = fresh()
 cseg.execute("SET GLOBAL sql_audit_path='%s'" % SEG_D)
-cseg.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(cseg, 'nats://localhost:4222')
 cseg.execute("SET GLOBAL sql_audit_nats_subject='seg.e2e'")
 cseg.execute("SET GLOBAL sql_audit_mode='both'")
 cseg.execute("SELECT 1")  # warm the connection
 time.sleep(0.8)
-# fresh subscriber AFTER warmup: no drain needed, first messages are the
-# segmented frames of the big statement
+drain()  # settle the global queue before subscribing (see drain note)
 s_seg, f_seg = _nats_sub("seg.e2e")
-cseg.execute("SELECT '%s'" % ("S" * 2100000))
+cseg.execute("SELECT '%s'" % ("It''s a \\x41 S" + "S" * 2100000))  # quotes + literal backslash (BR-D04-lite)
 time.sleep(2.0)
-frames = _recv_payload(s_seg, f_seg, want=12, timeout=2.5)
+frames = _recv_payload(s_seg, f_seg, want=12, timeout=8.0)
 seg_frames = [fr for fr in frames if fr[:8] == b"SQLASEG1"]
 reassembled = None
 if seg_frames:
@@ -632,19 +672,20 @@ c_rst7.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
 c_rst7.close()
 
 # G10-anchor: anchor message on <subject>.anchor matches local chain head
-ANC_D = "/root/.duckdb/sql_audit_anchor"
+ANC_D = DROOT + "/sql_audit_anchor"
 shutil.rmtree(ANC_D, ignore_errors=True)
 canc = fresh()
 canc.execute("SET GLOBAL sql_audit_path='%s'" % ANC_D)
-canc.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(canc, 'nats://localhost:4222')
 canc.execute("SET GLOBAL sql_audit_nats_subject='anc.e2e'")
 canc.execute("SET GLOBAL sql_audit_mode='both'")
 canc.execute("SELECT 1")  # warm the connection BEFORE subscribing
 time.sleep(0.8)
+drain()
 s_anc, f_anc = _nats_sub("anc.e2e.anchor")  # fresh subscriber
 for i in range(150): canc.execute("SELECT %d" % (5000+i))
 time.sleep(2.0)
-anchors = _recv_payload(s_anc, f_anc, want=5, timeout=2.5)
+anchors = _recv_payload(s_anc, f_anc, want=5, timeout=8.0)
 anc_ok = False
 anc_note = "no anchor received"
 for a in anchors:
@@ -708,8 +749,8 @@ verdict("G12-perdb", hA[11] != "b_authn" and hB[11] == "b_authn",
 cqA.close(); cqB.close()
 
 # L1: externalized key file — key lives outside the audit dir
-EXTK = "/root/.duckdb/audit_keys/external.key"
-KDIR = "/root/.duckdb/sql_audit_kf"
+EXTK = DROOT + "/audit_keys/external.key"
+KDIR = DROOT + "/sql_audit_kf"
 shutil.rmtree(KDIR, ignore_errors=True)
 os.makedirs(os.path.dirname(EXTK), exist_ok=True)
 if os.path.exists(EXTK): os.remove(EXTK)
@@ -732,7 +773,7 @@ c_rst9.close()
 # L3: NATS confirm mode — publish with PING/PONG ack still delivers
 cd = fresh()
 cd.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
-cd.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(cd, 'nats://localhost:4222')
 cd.execute("SET GLOBAL sql_audit_nats_subject='conf.e2e'")
 cd.execute("SET GLOBAL sql_audit_mode='both'")
 cd.execute("SET GLOBAL sql_audit_nats_confirm=true")
@@ -749,7 +790,7 @@ cf = fresh()
 rec0 = cf.execute("SELECT * FROM sql_audit_health()").fetchone()[3]
 for i in range(50): cf.execute("SELECT %d" % (i))
 pend_before = cf.execute("SELECT * FROM sql_audit_health()").fetchone()[2]
-time.sleep(1.0)
+time.sleep(3.0)
 h_dr = cf.execute("SELECT * FROM sql_audit_health()").fetchone()
 verdict("G12-drain", h_dr[2] == 0 and h_dr[3] - rec0 >= 50,
         "pending %d -> %d, records +%d (queue converged)" % (
@@ -758,18 +799,19 @@ cf.close()
 
 # L10/L9/L2: subscriber tool end-to-end — reassembly + HMAC re-verify + reconcile
 SUBJ = "tool.e2e"
-TDIR = "/root/.duckdb/sql_audit_tool"
+TDIR = DROOT + "/sql_audit_tool"
 shutil.rmtree(TDIR, ignore_errors=True)
 ct = fresh()
 ct.execute("SET GLOBAL sql_audit_path='%s'" % TDIR)
-ct.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(ct, 'nats://localhost:4222')
 ct.execute("SET GLOBAL sql_audit_nats_subject='%s'" % SUBJ)
 ct.execute("SET GLOBAL sql_audit_mode='both'")
 ct.execute("SELECT 1")  # warm the connection BEFORE the tool subscribes
 time.sleep(0.8)
-tool = subprocess.Popen([sys.executable, "/tmp/sql_audit_sub.py",
+drain()
+tool = subprocess.Popen([sys.executable, SUBTOOL,
                          "--url", "nats://localhost:4222", "--subject", SUBJ,
-                         "--duration", "6", "--keyfile", os.path.join(TDIR, "chain.key"),
+                         "--duration", "12", "--keyfile", os.path.join(TDIR, "chain.key"),
                          "--reconcile", TDIR],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 time.sleep(1.0)  # let the tool register its SUB before we publish
@@ -831,6 +873,49 @@ t_perf = time.perf_counter() - t0
 qps = 1000 / t_perf
 verdict("G7-perf", qps > 1000, "QPS=%.0f" % qps)
 c_perf.close()
+
+# === G13: BR-C1 thread_local BridgeGuard — concurrent connections stay audited ===
+# While connection A publishes through the bridge (its consumer thread runs
+# bridge SQL under BridgeGuard), connection B on a different thread must
+# still be fully audited: if the guard were a plain process-global flag, B's
+# statements landing during A's bridge window would be silently skipped.
+import threading
+C13 = DROOT + "/sql_audit_c1"
+drain()  # earlier groups' queued records must not land in C13
+shutil.rmtree(C13, ignore_errors=True)
+ca13 = fresh()
+ca13.execute("SET GLOBAL sql_audit_path='%s'" % C13)
+nats_on(ca13, 'nats://localhost:4222')
+ca13.execute("SET GLOBAL sql_audit_nats_subject='c1.e2e'")
+ca13.execute("SET GLOBAL sql_audit_mode='both'")
+
+n_b = [0]
+def b_thread():
+    cb13 = fresh()  # separate thread, separate connection, same audit dir
+    cb13.execute("SET GLOBAL sql_audit_path='%s'" % C13)  # mode stays local
+    for i in range(300):
+        cb13.execute("SELECT %d" % i)
+        n_b[0] += 1
+    cb13.close()
+
+tb = threading.Thread(target=b_thread)
+tb.start()
+for i in range(200): ca13.execute("SELECT %d" % (9000 + i))  # A publishes via bridge
+tb.join()
+time.sleep(2.0)
+
+want_b = {"SELECT %d" % i for i in range(300)}
+got_b = sum(1 for r in get_records(C13)
+            if r.get("record_type") == "STMT" and r.get("query") in want_b)
+h13 = ca13.execute("SELECT * FROM sql_audit_health()").fetchone()
+v13 = ca13.execute("SELECT * FROM sql_audit_verify()").fetchone()
+verdict("G13-br-c1", got_b == 300 and h13[6] >= 200 and v13[0] == True,
+        "B audited %d/300 while A published %d, chain ok=%s" % (got_b, h13[6], v13[0]))
+ca13.close()
+shutil.rmtree(C13, ignore_errors=True)
+c_rst13 = fresh()
+c_rst13.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)
+c_rst13.close()
 
 # === SUMMARY ===
 log("\n" + "=" * 70)

@@ -44,13 +44,15 @@ int32_t sql_audit_set_key_file(const char* path, int64_t path_len);
 int32_t sql_audit_set_nats_confirm(int32_t on);
 int32_t sql_audit_set_disk_free_pct(int64_t pct);
 int64_t sql_audit_get_disk_free_pct(void);
-// Bridge to nats_rw extension (v2.0)
+// Bridge to nats_rw extension (v2.0). Payloads are hex-encoded raw bytes
+// with explicit lengths (SEG frames contain NULs); rebuilt via unhex().
 int32_t sql_audit_bridge_publish(
-    const char** subjects, const char** payloads, int64_t count,
-    const char* secret_name, int32_t confirm, uint32_t timeout_sec,
+    const char* subject, const uint8_t** payloads, const int64_t* payload_lens,
+    int64_t count, const char* secret_name, int32_t confirm, uint32_t timeout_sec,
     char* err_buf, int64_t err_len);
 int32_t sql_audit_bridge_probe_function(void);
 int32_t sql_audit_bridge_try_load_nats_rw(void);
+void sql_audit_bridge_set_nats_rw_path(const char* path, int64_t path_len);
 int32_t sql_audit_set_nats_secret_bridge(const char* secret_name, int64_t name_len);
 #ifdef __cplusplus
 }

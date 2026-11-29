@@ -458,12 +458,37 @@ static void KeyFileCallback(ClientContext &ctx, SetScope scope, Value &input) {
 static void NatsConfirmCallback(ClientContext &ctx, SetScope scope, Value &input) {
     sql_audit_set_nats_confirm(input.GetValue<bool>() ? 1 : 0);
 }
+void SetBridgeDatabase(DatabaseInstance *db); // bridge.cpp
+void RequestBridgeRebind();                   // bridge.cpp
+
 // v2.0: secret_name now points to a nats_rw secret (not our own type)
 static void NatsSecretCallback(ClientContext &ctx, SetScope scope, Value &input) {
     auto secret_name = input.ToString();
     if (secret_name.empty()) return;
+    // Secrets are per-database: bind the bridge to THIS context's database
+    // (where the named secret was created), not merely the newest one LOADed
+    // in the process — otherwise a concurrently-loaded second database
+    // starves the bridge of the secret it needs.
+    if (ctx.db) {
+        // Secrets are per-database and named: a same-name secret on an
+        // older database (e.g. a stale URL) must not keep serving the
+        // bridge — re-target to THIS database and retire the connection
+        // at the consumer thread's next publish.
+        SetBridgeDatabase(ctx.db.get());
+        RequestBridgeRebind();
+    }
     // Notify Rust to update the bridge's secret_name
     sql_audit_set_nats_secret_bridge(secret_name.c_str(), (int64_t)secret_name.size());
+}
+
+// Optional explicit path to the nats_rw extension binary. The bridge must
+// LOAD nats_rw on its own connection (duckdb 2.0 LOAD is connection-scoped);
+// a bare LOAD resolves via the extension directory, whose name is
+// version-scoped and may not match the sql_audit build (local/dev builds) —
+// this setting makes the resolution deterministic.
+static void NatsRwPathCallback(ClientContext &ctx, SetScope scope, Value &input) {
+    auto path = input.ToString();
+    sql_audit_bridge_set_nats_rw_path(path.c_str(), (int64_t)path.size());
 }
 
 static void DiskFreePctCallback(ClientContext &ctx, SetScope scope, Value &input) {
@@ -498,7 +523,7 @@ static void RehookFunction(DataChunk &args, ExpressionState &state, Vector &resu
 
 // === Load ===
 // Bridge database setter (implemented in sql_audit_bridge.cpp)
-void SetBridgeDatabase(DatabaseInstance *db);
+
 
 static void LoadInternal(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
@@ -559,6 +584,8 @@ static void LoadInternal(ExtensionLoader &loader) {
                               LogicalType::BOOLEAN, Value::BOOLEAN(false), NatsConfirmCallback, SetScope::GLOBAL);
     config.AddExtensionOption("sql_audit_nats_secret_name", "Name of the sql_audit_nats secret with NATS credentials",
                               LogicalType::VARCHAR, Value(""), NatsSecretCallback, SetScope::GLOBAL);
+    config.AddExtensionOption("sql_audit_nats_rw_path", "Path to the nats_rw extension binary the bridge LOADs on its own connection (empty = bare LOAD nats_rw via extension dir)",
+                              LogicalType::VARCHAR, Value(""), NatsRwPathCallback, SetScope::GLOBAL);
     config.AddExtensionOption("sql_audit_disk_free_pct", "Stop writing when disk free %% below this (0=disabled)",
                               LogicalType::BIGINT, Value::BIGINT(5), DiskFreePctCallback, SetScope::GLOBAL);
     // internal per-DB hook state (do not SET manually)

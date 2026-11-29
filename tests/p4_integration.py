@@ -17,6 +17,16 @@ import urllib.request, urllib.parse
 ISS = "http://127.0.0.1:18443/realms/quack"
 EXT = "/home/xiehq/quack-verify/duckdb-sql-audit/build/release/extension/sql_audit/sql_audit.duckdb_extension"
 ACL = "/home/xiehq/quack-verify/build/duckdb-acl/build/release/extension/acl/acl.duckdb_extension"
+NATSRW = os.environ.get("SQL_AUDIT_NATSRW_EXT",
+    "/home/xiehq/quack-verify/duckdb-nats-rw/build/release/extension/nats_rw/nats_rw.duckdb_extension")
+
+def nats_on(c, url, secret="natstest"):
+    """v2.0: the NATS endpoint lives in an nats_rw SECRET, not a URL setting."""
+    assert os.path.exists(NATSRW), "nats_rw ext not found: %r" % NATSRW
+    c.execute("LOAD '%s'" % NATSRW)
+    c.execute("CREATE OR REPLACE SECRET %s (TYPE nats_rw, URL '%s')" % (secret, url))
+    c.execute("SET GLOBAL sql_audit_nats_secret_name='%s'" % secret)
+    c.execute("SET GLOBAL sql_audit_nats_rw_path='%s'" % NATSRW)  # bridge self-LOAD, deterministic
 D = "/root/.duckdb/sql_audit_p4i"
 
 R = {}
@@ -428,7 +438,7 @@ while b"PONG" not in buf.readline(): pass
 c33 = con(); c33.execute("LOAD '%s'" % EXT)
 c33.execute("SET GLOBAL sql_audit_path='%s'" % D33)
 c33.execute("SET GLOBAL sql_audit_max_file_mb=1")
-c33.execute("SET GLOBAL sql_audit_nats_url='nats://localhost:4222'")
+nats_on(c33, 'nats://localhost:4222')
 c33.execute("SET GLOBAL sql_audit_nats_subject='tp33'")
 c33.execute("SET GLOBAL sql_audit_mode='both'")
 for i in range(2000): c33.execute("SELECT '%s'" % ("r" * 700))

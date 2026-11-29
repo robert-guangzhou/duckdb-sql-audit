@@ -2,10 +2,39 @@ use hmac::{Hmac, Mac};
 use sha2::{Sha256, Digest};
 use std::fs;
 use std::path::Path;
-use std::io::Write;
 
 pub struct ChainKey {
     key: Vec<u8>,
+}
+
+/// Fill buf with OS randomness without pulling in the getrandom crate.
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom: {}", e))?;
+    f.read_exact(buf).map_err(|e| format!("read urandom: {}", e))
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(algorithm: *const core::ffi::c_void,
+                           buffer: *mut u8, length: u32,
+                           flags: u32) -> u32; // NTSTATUS
+    }
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002;
+    let rc = unsafe {
+        BCryptGenRandom(core::ptr::null(), buf.as_mut_ptr(),
+                        buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    };
+    if rc == 0 { // STATUS_SUCCESS
+        Ok(())
+    } else {
+        Err(format!("BCryptGenRandom failed: NTSTATUS 0x{:08X}", rc))
+    }
 }
 
 pub struct AuditChain {
@@ -36,19 +65,17 @@ impl ChainKey {
             }
             Ok(Self { key })
         } else {
-            // Generate random key via the OS RNG (/dev/urandom on Linux).
-            // Uses the sha2 hasher over urandom bytes for cross-platform
-            // compatibility without the getrandom crate dependency.
+            // Generate random key via the OS RNG. Unix reads /dev/urandom;
+            // Windows uses BCryptGenRandom (the /dev path does not exist
+            // there — v2.0's urandom-only version broke key creation on
+            // Windows, making every SET sql_audit_path to a fresh dir fail
+            // and silently keep the previous directory).
             let mut key = vec![0u8; 32];
-            {
-                use std::io::Read;
-                let mut f = fs::File::open("/dev/urandom")
-                    .map_err(|e| format!("open /dev/urandom: {}", e))?;
-                f.read_exact(&mut key).map_err(|e| format!("read urandom: {}", e))?;
-            }
+            fill_os_random(&mut key)?;
             // Write with 0600 permissions
             #[cfg(unix)]
             {
+                use std::io::Write;
                 use std::os::unix::fs::OpenOptionsExt;
                 if let Some(parent) = key_path.parent() {
                     let _ = fs::create_dir_all(parent);

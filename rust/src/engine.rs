@@ -122,28 +122,32 @@ impl AuditEngine {
             let cfg = self.config.lock().unwrap();
             (cfg.max_file_mb, cfg.retention_files, cfg.retention_policy)
         };
-        // Hold the dir flock from BEFORE sink creation (LocalSink::new runs
-        // the torn-tail truncate) through the swap: a consumer-thread append
-        // racing the switch could otherwise glue a record onto a torn tail
-        // after the truncate already passed (proven in R3).
+        // Lock order MUST match emit_atomic: chain → sink → dir flock.
+        // Acquiring the flock FIRST deadlocks against a consumer that
+        // holds the engine locks mid-emit and waits for the same flock
+        // (proven on linux: SET sql_audit_path while the consumer was
+        // appending into the target dir).
+        // The R3 invariant is preserved — and strengthened: with the
+        // engine locks held, our own consumer cannot start an append
+        // between LocalSink::new's torn-tail truncate and the swap at all;
+        // the flock still serializes against OTHER PROCESSES across the
+        // truncate→swap window.
+        let cfg = self.config.lock().unwrap().clone();
+        let mut chain_g = self.chain.lock().unwrap();
+        let mut sink_g = self.sink.lock().unwrap();
         let _dlock = crate::sink_local::DirLock::acquire(&dir);
         match LocalSink::new(SinkConfig { dir: dir.clone(), max_file_mb: mb, retention_files: rf, retention_policy: rp }) {
             Ok(sk) => {
                 let (resume_seq, resume_prev) = resume_point(&sk);
                 // Resume chain from existing records (prevents seq collision on path switch)
-                let cfg = self.config.lock().unwrap().clone();
                 match new_chain(&cfg, &dir, resume_seq, resume_prev) {
                     Ok(ch) => {
                         let c = sk.existing_record_count();
-                        // Swap chain+sink under both locks (chain→sink, same
-                        // order as emit_atomic) so a concurrent writer can
-                        // never pair the new chain with the old sink.
-                        {
-                            let mut chain_g = self.chain.lock().unwrap();
-                            let mut sink_g = self.sink.lock().unwrap();
-                            *chain_g = Some(ch);
-                            *sink_g = Some(sk);
-                        }
+                        // Swap under the already-held locks (same order as
+                        // emit_atomic) so a concurrent writer can never pair
+                        // the new chain with the old sink.
+                        *chain_g = Some(ch);
+                        *sink_g = Some(sk);
                         *self.record_count.lock().unwrap() = c;
                         0
                     }
@@ -705,35 +709,6 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-/// Parse a NATS credentials file (.creds): extract JWT and NKey seed.
-/// Format: comment blocks with `-----BEGIN NATS JWT-----` and `-----BEGIN USER NKEY SEED-----`
-fn parse_creds_file(path: &str) -> Result<(String, String), String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("read {}: {}", path, e))?;
-    let mut jwt = String::new();
-    let mut seed = String::new();
-    let mut in_jwt = false;
-    let mut in_seed = false;
-    for line in content.lines() {
-        let l = line.trim();
-        if l.contains("BEGIN NATS JWT") { in_jwt = true; continue; }
-        if l.contains("END NATS JWT") { in_jwt = false; continue; }
-        if l.contains("BEGIN USER NKEY SEED") || l.contains("BEGIN PRIVATE KEY") { in_seed = true; continue; }
-        if l.contains("END USER NKEY SEED") || l.contains("END PRIVATE KEY") { in_seed = false; continue; }
-        if l.starts_with("}") { in_jwt = false; in_seed = false; continue; }
-        if in_jwt && !l.starts_with("/*") && !l.starts_with("//") && !l.is_empty() {
-            jwt.push_str(l);
-        }
-        if in_seed && !l.starts_with("/*") && !l.starts_with("//") && !l.is_empty() {
-            seed.push_str(l);
-        }
-    }
-    if jwt.is_empty() || seed.is_empty() {
-        return Err("creds file missing JWT or seed".to_string());
-    }
-    Ok((jwt, seed))
 }
 
 /// Check free disk space percentage (0-100) on the given directory

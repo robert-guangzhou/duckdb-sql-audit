@@ -25,9 +25,12 @@ per-statement `conn_id` correlation).
 - **NATS publishing via nats_rw** (v2.0): `local`/`nats`/`both`/`off` modes.
   Publishes through the [nats_rw](https://github.com/robert-guangzhou/duckdb-nats-rw)
   extension (TLS/mTLS, connection pooling, mature async-nats client).
-  Degraded mode: when NATS is unavailable, audit records automatically fall
-  back to local files (no silent data loss); retries every 30s and recovers
-  automatically. Periodic chain-head anchors on `<subject>.anchor`.
+Degraded mode: when NATS is unavailable, audit records automatically fall
+back to local files (no silent data loss); retries every 30s and recovers
+automatically. Periodic chain-head anchors on `<subject>.anchor`. Records
+larger than the server's max_payload (default 1 MiB) are transparently
+segmented into `SQLASEG1` binary frames — `tools/sql_audit_sub.py`
+reassembles them.
 - **Multi-process safe**: writers take a per-directory flock and rebase onto
   the disk tail — concurrent sessions on one audit dir keep the chain linear.
 - **quack integration**: takes over `quack_authentication_function` /
@@ -77,6 +80,7 @@ SELECT sql_audit_rehook();          -- manual hook recovery
 | `sql_audit_mode` | `local` | `local` / `nats` / `both` / `off` |
 | `sql_audit_nats_subject` | `sqlaudit` | record subject; anchors on `<subject>.anchor` |
 | `sql_audit_nats_secret_name` | *(empty)* | name of a `nats_rw` SECRET with credentials |
+| `sql_audit_nats_rw_path` | *(empty)* | explicit path to the `nats_rw` extension binary the bridge LOADs on its own connection (empty = bare `LOAD nats_rw` via the extension directory) |
 | `sql_audit_nats_confirm` | false | PING/PONG ack per publish (via nats_rw's confirm param) |
 | `sql_audit_auto_hook` | true | auto re-take quack hooks when overwritten |
 
@@ -132,7 +136,7 @@ writer cannot see locally (power-loss torn writes).
 
 ## Tests
 
-- `tests/comprehensive_final.py` — 64 cases: capture/regression, chain
+- `tests/comprehensive_final.py` — 65 cases: capture/regression, chain
   attacks (field tamper / key swap / splice), rotation & retention, halt
   rollback, NATS modes & outage cooldown, attribution, ACL/gatekeeper/
   quack co-existence, auto-rechain, multi-process (sequential + concurrent),
@@ -154,3 +158,11 @@ writer cannot see locally (power-loss torn writes).
   stored); the stored prefix is byte-budgeted to ≤256B.
 - C08–C12 (server_uri / client ip / host / version / platform) require
   upstream quack callback changes; recorded as null today.
+- **Windows**: 0700/0600 permission bits are not enforced (the filesystem
+  ignores POSIX modes; files are world-readable — use NTFS ACLs outside
+  DuckDB if required). Key generation uses BCryptGenRandom.
+- **One audit engine per process**: `sql_audit` keeps a process-global
+  engine (chain, path, mode). Multiple DuckDB databases in one process
+  share it; the bridge binds to the database of the last
+  `SET sql_audit_nats_secret_name` (secrets and `LOAD`s are per-database
+  in DuckDB 2.0). One database per process is the recommended deployment.
