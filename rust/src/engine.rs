@@ -79,12 +79,6 @@ pub struct AuditEngine {
     conn_record_count: Arc<Mutex<u64>>,
     anchor_counter: Arc<Mutex<u64>>,
     conn_anchor_counter: Arc<Mutex<u64>>,
-    /// Global seq shared by BOTH series: each chain's prev_hash closes
-    /// within itself, while seq stays a global timeline (a CONN record's
-    /// seq locates it among all records). Gaps inside one series are by
-    /// design; verify enforces per-series strict monotonicity + chain
-    /// linkage instead of +1 continuity.
-    seq_counter: Arc<Mutex<u64>>,
     conn_counter: Arc<Mutex<u64>>,
     conn_reject_counter: Arc<Mutex<u64>>,
     /// Disk watermark guard: stop writing below this pct free (None=off)
@@ -115,7 +109,6 @@ impl AuditEngine {
         let (c_resume_seq, c_resume_prev) = resume_point(&conn_sink_probe);
         let conn_chain = new_chain(&config, &dir, c_resume_seq, c_resume_prev)?;
         let conn_count = conn_sink_probe.existing_record_count();
-        let seq_start = resume_seq.max(c_resume_seq);
         // BridgeSink: NATS publishing via nats_rw extension (no direct connection)
         let bridge_sink = if config.nats_secret_name.is_some() {
             let sn = config.nats_secret_name.clone().unwrap_or_default();
@@ -132,7 +125,6 @@ impl AuditEngine {
             conn_record_count: Arc::new(Mutex::new(conn_count)),
             anchor_counter: Arc::new(Mutex::new(0)),
             conn_anchor_counter: Arc::new(Mutex::new(0)),
-            seq_counter: Arc::new(Mutex::new(seq_start)),
             conn_counter: Arc::new(Mutex::new(0)),
             conn_reject_counter: Arc::new(Mutex::new(0)),
             disk_free_pct: Arc::new(Mutex::new(None)),
@@ -146,7 +138,6 @@ impl AuditEngine {
             conn_chain: self.conn_chain.clone(), conn_sink: self.conn_sink.clone(),
             record_count: self.record_count.clone(), conn_record_count: self.conn_record_count.clone(),
             anchor_counter: self.anchor_counter.clone(), conn_anchor_counter: self.conn_anchor_counter.clone(),
-            seq_counter: self.seq_counter.clone(),
             conn_counter: self.conn_counter.clone(), conn_reject_counter: self.conn_reject_counter.clone(),
             disk_free_pct: self.disk_free_pct.clone(),
         }
@@ -165,7 +156,6 @@ impl AuditEngine {
         // R3 invariant per series: engine locks held => our own consumer
         // cannot append between LocalSink::new's torn-tail truncate and the
         // swap; the flock serializes against OTHER PROCESSES.
-        let mut max_tail: u64 = 0;
         // --- S series ---
         {
             let mut chain_g = self.chain.lock().unwrap();
@@ -176,7 +166,6 @@ impl AuditEngine {
                                               prefix: "audit-" }) {
                 Ok(sk) => {
                     let (rs, rp2) = resume_point(&sk);
-                    max_tail = max_tail.max(rs);
                     match new_chain(&cfg_snap, &dir, rs, rp2) {
                         Ok(ch) => {
                             let c = sk.existing_record_count();
@@ -203,7 +192,6 @@ impl AuditEngine {
                                               prefix: "conn-" }) {
                 Ok(sk) => {
                     let (rs, rp2) = resume_point(&sk);
-                    max_tail = max_tail.max(rs);
                     match new_chain(&cfg_snap, &dir, rs, rp2) {
                         Ok(ch) => {
                             let c = sk.existing_record_count();
@@ -220,13 +208,7 @@ impl AuditEngine {
                 Err(e) => { eprintln!("sql_audit: C-series sink init failed: {}", e); return -1; },
             }
         }
-        // Global seq ADOPTS the highest tail (cross-process advances) but
-        // never moves backward — in-flight records must not reuse numbers.
-        {
-            let mut sc = self.seq_counter.lock().unwrap();
-            if *sc < max_tail { *sc = max_tail; }
-        }
-        eprintln!("sql_audit: path switched to {} (seq->{})", dir.display(), max_tail);
+        eprintln!("sql_audit: path switched to {}", dir.display());
         0
     }
 
@@ -392,13 +374,11 @@ impl AuditEngine {
             let vd = rec.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
             let eh = rec.get("entry_hmac").and_then(|v| v.as_str()).unwrap_or("");
             let sp = rec.get("prev_hash").and_then(|v| v.as_str()).unwrap_or("");
-            // seq STRICT MONOTONICITY within the series: the global seq is
-            // shared with the other series (gaps by design), so +1
-            // continuity no longer holds; a non-increasing seq is a
-            // replay/dup and breaks the timeline. Pure deletions are caught
-            // by the prev_hash linkage below.
+            // seq continuity WITHIN the series (independent per-series
+            // counters): a gap means a record was lost or deleted inside
+            // the retained window; a non-increasing seq is a replay/dup.
             if let Some(ls) = last_seq {
-                if seq <= ls { return seq as i64; }
+                if seq != ls + 1 { return seq as i64; }
             }
             if let Some(expected) = &prev {
                 if sp != expected.as_str() { return seq as i64; }
@@ -487,8 +467,7 @@ impl AuditEngine {
                 match chain_g.as_mut() {
                     Some(c) => {
                         let prev = c.chain_head().to_string();
-                        let seq = self.next_seq(c.seq());
-                        let (_, hmac) = c.seal_entry(seq, ts, record_type, &principal, verdict, hash_field);
+                        let (seq, hmac) = c.build_entry(ts, record_type, &principal, verdict, hash_field);
                         serde_json::to_string(&mk_record(seq, prev, hmac)).unwrap_or_default()
                     }
                     None => return false,
@@ -531,8 +510,7 @@ impl AuditEngine {
             let saved_seq = c.seq();
             let saved_head = c.chain_head().to_string();
             let prev = saved_head.clone();
-            let seq = self.next_seq(c.seq());
-            let (_, hmac) = c.seal_entry(seq, ts, record_type, &principal, verdict, hash_field);
+            let (seq, hmac) = c.build_entry(ts, record_type, &principal, verdict, hash_field);
             let record = mk_record(seq, prev, hmac);
             let line = serde_json::to_string(&record).unwrap_or_default();
             let ok = sink_g.as_mut().map(|sk| sk.append(&line)).unwrap_or(false);
@@ -559,20 +537,6 @@ impl AuditEngine {
                       hash_field: &str, mk_record: F) -> bool
     where F: FnOnce(u64, String, String) -> serde_json::Value {
         self.emit_at(false, ts, record_type, verdict, hash_field, mk_record)
-    }
-
-    /// Allocate the next global seq. `chain_seq` is the series chain's
-    /// CURRENT seq (post-rebase) — the counter converges to it before
-    /// allocating so a cross-process writer's advance (seen via the disk
-    /// tail rebase) is adopted instead of collided with. The counter NEVER
-    /// moves backward: resetting it to a fresh dir's tail reused numbers
-    /// for in-flight records and leaked them across dirs (proven:
-    /// A->B->A switch put old-dir records into B with seq 1..n).
-    fn next_seq(&self, chain_seq: u64) -> u64 {
-        let mut sc = self.seq_counter.lock().unwrap();
-        if *sc < chain_seq { *sc = chain_seq; }
-        *sc += 1;
-        *sc
     }
 
     pub fn process_message(&self, msg: CaptureMsg) {

@@ -1,7 +1,7 @@
 extension:
   name: sql_audit
   description: "Full-statement SQL auditing with tamper-evident hash chains: STMT/SYS and CONN records in two independently-retained series (audit-*.jsonl + <subject>, conn-*.jsonl + <subject>.conn), local rotating JSONL and/or NATS publishing via the nats_rw extension, client attribution via quack hook takeover with faithful delegation and auto-rechain"
-  version: 2.1.0
+  version: 2.1.1
   language: C++
   build: cmake
   license: BSL 1.1
@@ -52,9 +52,11 @@ docs:
       `entry_hmac = HMAC-SHA256(key, seq|ts|type|principal|verdict|hash_field|prev_hash)`.
       `sql_audit_verify()` walks each chain and reports the first bad seq;
       splicing (delete a record + rewire `prev_hash`) is detected because
-      `prev_hash` is inside the HMAC. A single global seq is shared across
-      both series, so a CONN record's seq locates it on the overall
-      timeline. Retention-pruned histories verify with retained-window
+      `prev_hash` is inside the HMAC. Each series keeps its own seq
+      counter (1..n; cross-series overlap is expected — cross ordering is
+      by timestamp / conn_id), and a within-series seq gap is itself a
+      reported anomaly. Retention-pruned histories verify with
+      retained-window
       semantics (`window_start_seq` exposes the head gap).
     - **Record kinds**: STMT (full query text, never truncated), CONN
       (connection open/reject with token fingerprint, authoritative

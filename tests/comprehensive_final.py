@@ -111,9 +111,7 @@ if recs:
             "seq monotonic")
 c5 = fresh()
 v = c5.execute("SELECT * FROM sql_audit_verify()").fetchone()
-# window_start may sit above 1: the shared global seq adopts the default
-# dir's prior tail, so a fresh dir legitimately starts at an offset.
-verdict("G2-verify", v[0] == True and v[4] >= 1, "ok=%s total=%d window_start=%d" % (v[0], v[2], v[4]))
+verdict("G2-verify", v[0] == True and v[4] == 1, "ok=%s total=%d window_start=%d" % (v[0], v[2], v[4]))
 
 # Tamper
 jl = sorted([f for f in os.listdir(AUDIT_DIR) if f.endswith(".jsonl")])
@@ -226,8 +224,20 @@ cp.execute("SET GLOBAL sql_audit_max_file_mb=1")
 cp.execute("SET GLOBAL sql_audit_retention_files=2")
 for i in range(300):
     cp.execute("SELECT '%s'" % ("p" * 12000))
-time.sleep(2.0)
-files_p = len([f for f in os.listdir(PRU) if f.startswith("audit-") and f.endswith(".jsonl")])  # S-series only; conn-* is a separate budget
+# wait for rotation+prune to CONVERGE (fixed sleeps truncated mid-rotation
+# on slow hosts and misread the un-pruned state as the final one)
+_t0 = time.time()
+while time.time() - _t0 < 20:
+    files_p = len([f for f in os.listdir(PRU) if f.startswith("audit-") and f.endswith(".jsonl")])
+    _first = None
+    for _f in sorted(f for f in os.listdir(PRU) if f.startswith("audit-")):
+        for _l in open(os.path.join(PRU, _f), encoding="utf-8"):
+            if _l.strip():
+                _first = json.loads(_l).get("seq"); break
+        if _first is not None: break
+    if files_p == 2 and _first is not None and _first > 1:
+        break
+    time.sleep(0.5)
 verdict("G3b-pruned", files_p == 2, "files=%d (limit=2, deletion happened)" % files_p)
 vp = cp.execute("SELECT * FROM sql_audit_verify()").fetchone()
 verdict("G3b-verify", vp[0] == True, "verify=%s first_bad=%d" % (vp[0], vp[1]))
@@ -492,8 +502,11 @@ r1 = subprocess.run([sys.executable, "-c", mp_code, "0"], capture_output=True)
 r2 = subprocess.run([sys.executable, "-c", mp_code, "10"], capture_output=True)
 mp_ok = r1.returncode == 0 and r2.returncode == 0
 recs_mp = get_records()
-seqs_mp = [r["seq"] for r in recs_mp]
-seq_dup = len(seqs_mp) != len(set(seqs_mp))
+# per-series independent counters: uniqueness holds WITHIN each series;
+# audit-* and conn-* legitimately share the same numbers now
+s_mp = [r["seq"] for r in recs_mp if r.get("record_type") != "CONN"]
+c_mp = [r["seq"] for r in recs_mp if r.get("record_type") == "CONN"]
+seq_dup = (len(s_mp) != len(set(s_mp))) or (len(c_mp) != len(set(c_mp)))
 verdict("G8-multiproc", mp_ok and len(recs_mp) >= base_before + 10 and not seq_dup,
         "sessions ok=%s, +%d records, seq dup=%s" % (mp_ok, len(recs_mp) - base_before, seq_dup))
 c8 = fresh()
@@ -952,12 +965,13 @@ route_ok = (len(c_files) >= 1 and len(a_files) >= 1
             and all(r["record_type"] == "CONN" for r in c_recs) and len(c_recs) == 2
             and all(r["record_type"] != "CONN" for r in a_recs)   # negative
             and c_recs[0].get("token_fp") == __import__('hashlib').sha256("val-中文-it's".encode()).hexdigest()[:8])
-# global shared seq: no dups across series, strictly increasing per series,
-# and the timeline may start above 1 (default-dir tail adoption) with gaps
+# per-series INDEPENDENT counters: each series counts its own 1..n and is
+# duplicate-free and increasing; cross-series overlap is expected (cross
+# ordering is by ts / conn_id, not seq — audit F1 resolution)
 s_seqs = [r["seq"] for r in a_recs]; c_only = [r["seq"] for r in c_recs]
-seq_ok = (len(set(s_seqs + c_only)) == len(s_seqs + c_only)
-          and s_seqs == sorted(s_seqs) and c_only == sorted(c_only)
-          and not (set(s_seqs) & set(c_only)))
+seq_ok = (s_seqs == sorted(s_seqs) and c_only == sorted(c_only)
+          and len(set(s_seqs)) == len(s_seqs)
+          and len(set(c_only)) == len(c_only))
 verdict("G14-route", route_ok and seq_ok,
         "conn-file=%d audit-file=%d C=%d S=%d seq-global=%s fp-cn=%s" % (
             len(c_files), len(a_files), len(c_recs), len(a_recs), seq_ok, route_ok))

@@ -14,10 +14,11 @@ Records are split into two independently-retained series:
   NATS subject `<subject>.conn`, anchors on `<subject>.conn.anchor`.
 
 Both series are sealed with the same chain key but keep **separate
-prev_hash chains**; a single **global seq** is shared across them, so a
-CONN record's seq locates it on the overall timeline (per-series gaps are
-by design; verify enforces per-series monotonicity + chain linkage).
-Statements are correlated to their connection only by `conn_id`.
+prev_hash chains and separate seq counters** — each series counts its own
+records 1..n (seq overlap across series is expected; cross-series
+ordering is by timestamp / `conn_id`, never by seq). Verify enforces
+per-series seq continuity (+1) plus prev_hash linkage. Statements are
+correlated to their connection only by `conn_id`.
 
 ## What it does
 
@@ -28,8 +29,10 @@ Statements are correlated to their connection only by `conn_id`.
   `entry_hmac = HMAC-SHA256(key, seq|ts|type|principal|verdict|hash_field|prev_hash)`.
   `sql_audit_verify()` walks each chain and reports the first bad seq;
   splicing (delete-a-record + rewire `prev_hash`) is detected because
-  `prev_hash` is inside the HMAC. Retention-pruned histories verify with
-  retained-window semantics (`window_start_seq` exposes the head gap).
+  `prev_hash` is inside the HMAC. A seq gap within a series is itself a
+  reported anomaly (lost/deleted record). Retention-pruned histories
+  verify with retained-window semantics (`window_start_seq` exposes the
+  head gap).
 - **Connection records**: open/reject event, verdict, token fingerprint
   (sha256 of the client credential), authoritative rejection reason (via
   quack_oauth's audit log), self-reported `sub` (256-byte cap + full
@@ -178,6 +181,3 @@ per-series tail loss (records on disk above the highest received seq).
   `SET sql_audit_nats_secret_name` and self-heals (rebounds) when a newer
   database is loaded after the owning session closed. One database per
   process is the recommended deployment.
-- The shared global seq means a fresh audit dir legitimately starts at an
-  offset above 1 (the counter adopts the previous tail); per-series seq
-  gaps are by design and verify checks monotonicity + linkage.
