@@ -1217,7 +1217,71 @@ verdict("G14-parallel", v14i[0] == True and v14i[5] == True and mono_c and mono_
         "C=%d(exact) S=%d(>=160, async leftovers) chains ok=%s/%s mono=%s/%s" % (
             len(seqs_c), len(seqs_s), v14i[0], v14i[5], mono_c, mono_s))
 
-for dd in [D14, D14b, D14c, D14d, D14e, D14f, D14g, D14h, D14i]:
+# TC-S3: C-chain field tamper (sub) detected independently of the S chain
+import base64 as _b64
+def _jwt(sub_text):
+    def enc(d):
+        return _b64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+    return enc({"alg": "none"}) + "." + enc({"sub": sub_text, "azp": "cli-1"}) + ".sig"
+_AUTHN_SQL = "SELECT sql_audit_authn_chain(" + chr(39) + "{}" + chr(39) + ", ?, " + chr(39) + "v" + chr(39) + ")"
+D14t = DROOT + "/sql_audit_c14t"
+drain()
+shutil.rmtree(D14t, ignore_errors=True)
+ct14 = fresh()
+ct14.execute("SET GLOBAL sql_audit_path=" + chr(39) + D14t + chr(39))
+ct14.execute(_AUTHN_SQL.format("tjwt"), [_jwt("user-审计-42")]).fetchone()
+ct14.execute("SELECT 1")
+time.sleep(1.0)
+vt_pre = ct14.execute("SELECT * FROM sql_audit_verify()").fetchone()
+cf_t = sorted(f for f in os.listdir(D14t) if f.startswith("conn-"))[0]
+recs_t = [json.loads(l) for l in open(os.path.join(D14t, cf_t), encoding="utf-8") if l.strip()]
+assert recs_t and recs_t[0].get("sub") == "user-审计-42", recs_t[0].get("sub")
+tampered = list(recs_t)
+tampered[0]["sub"] = "user-EVIL-42"
+# HMAC covers token_fp; the C06 secondary check must catch a sub whose
+# stored sha256 no longer matches the stored text
+open(os.path.join(D14t, cf_t), "w", encoding="utf-8").write(
+    chr(10).join(json.dumps(r) for r in tampered) + chr(10))
+vt_post = ct14.execute("SELECT * FROM sql_audit_verify()").fetchone()
+ct14.close()
+verdict("G14-tamper", vt_pre[0] == True and vt_pre[5] == True
+        and vt_post[5] == False and vt_post[6] > 0 and vt_post[0] == True,
+        "pre c=%s -> tampered c_ok=%s c_first_bad=%d (s still %s)" % (
+            vt_pre[5], vt_post[5], vt_post[6], vt_post[0]))
+
+# TC-S13: data four kinds through the CONN path (non-ASCII / NUL binary /
+# empty / SQL NULL - probe-established contracts, 2026-11-30)
+D14j = DROOT + "/sql_audit_c14j"
+drain()
+shutil.rmtree(D14j, ignore_errors=True)
+cj = fresh()
+cj.execute("SET GLOBAL sql_audit_path=" + chr(39) + D14j + chr(39))
+BIN_TOK = 'a' + chr(0) + 'b中文'
+cj.execute(_AUTHN_SQL.format("j-bin"), [BIN_TOK]).fetchone()
+cj.execute(_AUTHN_SQL.format("j-empty"), [""]).fetchone()
+null_no_crash = True
+try:
+    cj.execute(_AUTHN_SQL.format("j-null"), [None]).fetchone()
+except Exception:
+    null_no_crash = False
+time.sleep(1.0)
+vj = cj.execute("SELECT * FROM sql_audit_verify()").fetchone()
+cj.close()
+recs_j = [r for r in get_records(D14j) if r.get("record_type") == "CONN"]
+import hashlib as _hl
+fp_bin = _hl.sha256(BIN_TOK.encode()).hexdigest()[:8]
+fp_empty = _hl.sha256(b"").hexdigest()[:8]
+got_ids = {r.get("conn_id"): r.get("token_fp") for r in recs_j}
+ok_j = (got_ids.get("j-bin") == fp_bin
+        and got_ids.get("j-empty") == fp_empty
+        and "j-null" not in got_ids
+        and vj[5] == True and vj[0] == True)
+verdict("G14-data", ok_j,
+        "bin fp=%s empty fp=%s null-record=%s c_ok=%s" % (
+            got_ids.get("j-bin") == fp_bin, got_ids.get("j-empty") == fp_empty,
+            "j-null" in got_ids, vj[5]))
+
+for dd in [D14, D14b, D14c, D14d, D14e, D14f, D14g, D14h, D14i, D14j, D14t]:
     shutil.rmtree(dd, ignore_errors=True)
 c_rst14 = fresh()
 c_rst14.execute("SET GLOBAL sql_audit_path='%s'" % AUDIT_DIR)

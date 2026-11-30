@@ -95,6 +95,6 @@ docs:
     fields (client ip/host, version/platform) need upstream quack callback
     changes; Windows does not enforce the 0700/0600 permission bits.
 
-    Tests: 76-case main suite + 11-case standalone manual verification
+    Tests: 78-case main suite + 11-case standalone manual verification
     pack + 26-case real-Keycloak integration suite in the repo's `tests/`
     directory.

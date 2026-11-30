@@ -149,7 +149,7 @@ per-series tail loss (records on disk above the highest received seq).
 
 ## Tests
 
-- `tests/comprehensive_final.py` — 76 cases (one platform/path-conditional; the canonical linux run executes 75, all green): capture/regression, chain
+- `tests/comprehensive_final.py` — 78 cases: capture/regression, chain
   attacks (field tamper / key swap / splice, per series), rotation &
   retention (per series + independence), halt rollback & isolation,
   NATS modes & outage cooldown, attribution, ACL/gatekeeper/quack
