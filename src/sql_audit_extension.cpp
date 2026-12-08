@@ -166,22 +166,41 @@ static void CheckAndRechain(DatabaseInstance &db, const char *setting,
 // === Parser Override ===
 // - g_in_chain: delegate evaluation inside a chain function is engine work,
 //   not a user statement.
-// - dispatch filter (L6): ONLY the placeholder form quack actually sends
-//   (`SELECT sql_audit_auth{n,z}_chain(?, ?)`) is filtered — it carries no
-//   audit information (the attributed record is produced INSIDE the chain
-//   function). A user's literal call `SELECT sql_audit_authz_chain('c','q')`
-//   is a normal statement and IS audited.
+// - dispatch exemption (L6 + CRITICAL-fix B, da 88c06cfc): EXACT-MATCH ONLY.
+//   The old prefix test let any statement that merely STARTED with the
+//   placeholder form skip auditing — runtime-proven bypass: trailing user
+//   clauses rode along unaudited. Only the exact placeholder forms quack's
+//   dispatch can produce are exempt (they carry no audit information; the
+//   attributed record is produced INSIDE the chain function). A user's
+//   literal call `SELECT sql_audit_authz_chain('c','q')` is a normal
+//   statement and IS audited. Spaced and unspaced parameter lists are both
+//   accepted (quack layout varies across versions).
 // Hot path: zero heap allocations — the old Lower() copy added ~17us at p99
 // (interleaved benchmark, acceptance gate is <5us).
-static inline bool DispatchPrefixAt(const char *s, size_t n, size_t pos,
-                                    const char *pre, size_t plen) {
-    if (pos + plen > n) return false;
-    for (size_t i = 0; i < plen; i++) {
-        char c = s[pos + i];
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        if (c != pre[i]) return false;
+static bool IsExactDispatch(const string &q) {
+    static const char *kForms[] = {
+        "select sql_audit_authn_chain(?, ?, ?)",
+        "select sql_audit_authn_chain(?,?,?)",
+        "select sql_audit_authz_chain(?, ?)",
+        "select sql_audit_authz_chain(?,?)",
+    };
+    const char *s = q.c_str();
+    size_t b = 0, e = q.size();
+    auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (b < e && ws(s[b])) b++;
+    while (e > b && ws(s[e - 1])) e--;
+    for (const char *form : kForms) {
+        const size_t flen = strlen(form);
+        if (e - b != flen) continue;
+        bool same = true;
+        for (size_t i = 0; i < flen; i++) {
+            char c = s[b + i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != form[i]) { same = false; break; }
+        }
+        if (same) return true;
     }
-    return true;
+    return false;
 }
 // Bridge guard: prevents auditing the bridge's own SQL (recursion)
 bool IsInBridge();
@@ -189,18 +208,8 @@ static ParserOverrideResult AuditOverride(ParserExtensionInfo *, const string &q
     g_override_calls.fetch_add(1, std::memory_order_relaxed);
     if (g_in_chain) return ParserOverrideResult();
     if (IsInBridge()) return ParserOverrideResult();
-    const char *s = query.c_str();
-    size_t n = query.size();
-    size_t lead = 0;
-    while (lead < n && (s[lead] == ' ' || s[lead] == '\t' || s[lead] == '\r' || s[lead] == '\n')) lead++;
-    if (lead >= n) return ParserOverrideResult();
-    static const char kDispatchA[] = "select sql_audit_authn_chain(?, ?";
-    static const char kDispatchZ[] = "select sql_audit_authz_chain(?, ?";
-    if (DispatchPrefixAt(s, n, lead, kDispatchA, sizeof(kDispatchA) - 1) ||
-        DispatchPrefixAt(s, n, lead, kDispatchZ, sizeof(kDispatchZ) - 1)) {
-        return ParserOverrideResult();
-    }
-    sql_audit_capture(query.c_str(), (int64_t)n);
+    if (IsExactDispatch(query)) return ParserOverrideResult();
+    sql_audit_capture(query.c_str(), (int64_t)query.size());
     return ParserOverrideResult();
 }
 
@@ -210,6 +219,26 @@ static void AuthnChainFunction(DataChunk &args, ExpressionState &state, Vector &
     auto auth_string = args.GetValue(1, 0).ToString();
     auto token = args.GetValue(2, 0).ToString();
     string authn_delegate = GetOwnStr(*state.GetContext().db, SET_DELEGATE_A);
+
+    // CRITICAL-fix A (da 40869634): the internal delegate setting is
+    // user-SETtable (registered without a validation callback), so the value
+    // read here is untrusted. It is interpolated into `SELECT %s(?, ?, ?)`,
+    // which is only safe for plain identifiers — anything else is a SQL
+    // injection payload (runtime-proven: expression injection executed via
+    // this path, unaudited under g_in_chain). Fail closed: reject.
+    if (!authn_delegate.empty() && !IsPlainIdentifier(authn_delegate)) {
+        AuditSysEvent("delegate_invalid", string(SET_DELEGATE_A) +
+                      " value rejected (not a plain identifier): " + authn_delegate);
+        string v_reject = "reject";
+        string r_invalid = "delegate_invalid";
+        sql_audit_conn_open(conn_id.c_str(), (int64_t)conn_id.size(),
+                            auth_string.c_str(), (int64_t)auth_string.size(),
+                            v_reject.c_str(), (int64_t)v_reject.size(),
+                            r_invalid.c_str(), (int64_t)r_invalid.size());
+        sql_audit_conn_reject_add();
+        result.SetValue(0, Value::BOOLEAN(false));
+        return;
+    }
 
     string verdict = "ok";
     bool allowed = true;
@@ -292,6 +321,18 @@ static void AuthzChainFunction(DataChunk &args, ExpressionState &state, Vector &
         result.SetValue(0, Value(query)); // pass-through
         return;
     }
+    // CRITICAL-fix A (da 249d93d0): same injection surface as the authn side
+    // — the untrusted setting is interpolated into `SELECT %s(?, ?)`. Fail
+    // closed: the statement fails (faithful to "a failing authz delegate
+    // fails the statement").
+    if (!IsPlainIdentifier(authz_delegate)) {
+        AuditSysEvent("delegate_invalid", string(SET_DELEGATE_Z) +
+                      " value rejected (not a plain identifier): " + authz_delegate);
+        // Statement-level failure (InvalidInput), NOT InternalException:
+        // internal-class exceptions invalidate the whole DuckDB database
+        // (proven by G15-inject-authz first run). Deny the statement only.
+        throw InvalidInputException("sql_audit: authz delegate rejected (not a plain identifier)");
+    }
     // Delegate with faithful semantics mirroring quack's Denied():
     //   error -> throw (Denied)   NULL -> NULL (Denied)
     //   BOOLEAN false -> NULL (Denied)   BOOLEAN true -> original query
@@ -319,7 +360,10 @@ static void AuthzChainFunction(DataChunk &args, ExpressionState &state, Vector &
             }
         } else {
             g_in_chain = false;
-            throw InternalException(res ? res->GetError() : "authz delegate produced no result");
+            // Same class as above: a failing DELEGATE is an external error,
+            // not an internal invariant violation — InternalException would
+            // invalidate the whole database. Fail the statement only.
+            throw InvalidInputException(res ? res->GetError() : "authz delegate produced no result");
         }
     } catch (std::exception &e) {
         AuditSysEvent("authz_delegate_error", string(authz_delegate) + ": " + e.what());
@@ -581,6 +625,11 @@ static void LoadInternal(ExtensionLoader &loader) {
         {LogicalType::VARCHAR, LogicalType::VARCHAR},
         LogicalType::VARCHAR, AuthzChainFunction);
     authz_chain.SetVolatile();
+    // duckdb 2.0 contract: a scalar function that can THROW during execution
+    // (invalid delegate rejected, delegate error) must be marked fallible —
+    // an unmarked throw is promoted to a fatal error that invalidates the
+    // whole database (proven by G15-inject-authz).
+    authz_chain.SetFallible();
     loader.RegisterFunction(authz_chain);
 
 // P4-3: manual re-hook

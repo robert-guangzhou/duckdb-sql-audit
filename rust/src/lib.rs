@@ -39,29 +39,52 @@ static CHANNEL: OnceLock<(Sender<engine::CaptureMsg>, Receiver<engine::CaptureMs
 // (sql_audit_get_panics), logged and returned as the entry's default value
 // instead of unwinding into DuckDB. Each default is what that entry already
 // means by "engine not ready".
+
+/// Safe C-buffer → &str (CRITICAL-fix F, da e845da2a/e992adab/774bf000):
+/// NULL pointer, negative length or invalid UTF-8 → None. The previous
+/// from_utf8_unchecked + from_raw_parts calls were UB on contract
+/// violations; the sole caller is our own C++ glue, so None is a
+/// defense-in-depth path, not an expected one.
+unsafe fn ffi_str<'a>(p: *const u8, l: i64) -> Option<&'a str> {
+    if p.is_null() || l < 0 || l > (1 << 30) { return None; }
+    let sl = std::slice::from_raw_parts(p, l as usize);
+    std::str::from_utf8(sl).ok()
+}
+
 #[no_mangle]
 pub extern "C" fn sql_audit_init() -> i32 {
     guarded(-1, "sql_audit_init", || {
-        if INITIALIZED.load(Ordering::SeqCst) { return 0; }
-        let (tx, rx) = bounded(QUEUE_CAPACITY);
-        let _ = CHANNEL.set((tx, rx));
-        let engine = match AuditEngine::new(EngineConfig::default()) {
-            Ok(e) => e, Err(_) => return -1,
-        };
-        let _ = ENGINE.set(engine);
-        let recv = CHANNEL.get().map(|(_, rx)| rx.clone()).unwrap();
-        let eng = ENGINE.get().map(|e| e.clone_handle()).unwrap();
-        thread::spawn(move || { engine::consumer_loop(recv, &eng); });
-        INITIALIZED.store(true, Ordering::SeqCst);
-        0
+        // Single-entrant init (CRITICAL-fix G, da ac109c04): the old
+        // load-check-store sequence let two concurrent LOADs both spawn a
+        // consumer thread on the same channel. swap() claims the init slot;
+        // a failed init releases it again.
+        if INITIALIZED.swap(true, Ordering::SeqCst) { return 0; }
+        let ok = (|| {
+            let (tx, rx) = bounded(QUEUE_CAPACITY);
+            CHANNEL.set((tx, rx)).ok()?;
+            let engine = AuditEngine::new(EngineConfig::default()).ok()?;
+            ENGINE.set(engine).ok()?;
+            let recv = CHANNEL.get().map(|(_, rx)| rx.clone()).unwrap();
+            let eng = ENGINE.get().map(|e| e.clone_handle()).unwrap();
+            thread::spawn(move || { engine::consumer_loop(recv, &eng); });
+            Some(())
+        })();
+        match ok {
+            Some(()) => 0,
+            None => { INITIALIZED.store(false, Ordering::SeqCst); -1 }
+        }
     })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_shutdown() {
     guarded((), "sql_audit_shutdown", || {
-        if !INITIALIZED.load(Ordering::SeqCst) { return; }
-        INITIALIZED.store(false, Ordering::SeqCst);
+        // Deliberate no-op (CRITICAL-fix H, da fe8cfbdc): resetting
+        // INITIALIZED here used to allow a re-init that stacked a SECOND
+        // consumer thread while the first kept running (nothing ever
+        // stopped it). Initialization is process-lifetime-once by design;
+        // the consumer thread and channel live until process exit. No C++
+        // call site exists today.
     })
 }
 
@@ -74,6 +97,9 @@ pub extern "C" fn sql_audit_capture(query_data: *const u8, query_len: i64) -> Sq
         if std::env::var("SQL_AUDIT_INJECT_PANIC").as_deref() == Ok("1") {
             panic!("injected: capture path");
         }
+        // CRITICAL-fix F: bytes are not required to be UTF-8, but the buffer
+        // must be a real buffer — reject NULL/negative before slicing.
+        if query_data.is_null() || query_len < 0 { return SqlAuditVerdict::Degraded; }
         let slice = unsafe { std::slice::from_raw_parts(query_data, query_len as usize) };
         let msg = engine::CaptureMsg::new(slice);
         if let Some((tx, _)) = CHANNEL.get() {
@@ -119,9 +145,7 @@ pub extern "C" fn sql_audit_flush(timeout_ms: i64) -> i32 {
 #[no_mangle]
 pub extern "C" fn sql_audit_set_path(path: *const u8, path_len: i64) -> i32 {
     guarded(-1, "sql_audit_set_path", || {
-        let path_str = unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(path, path_len as usize))
-        };
+        let Some(path_str) = (unsafe { ffi_str(path, path_len) }) else { return -1 };
         if let Some(eng) = ENGINE.get() { eng.set_output_dir(path_str) } else { -1 }
     })
 }
@@ -153,9 +177,7 @@ pub extern "C" fn sql_audit_set_retention_policy(halt: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn sql_audit_set_nats_subject(subject: *const u8, subject_len: i64) -> i32 {
     guarded(-1, "sql_audit_set_nats_subject", || {
-        let subj_str = unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(subject, subject_len as usize))
-        };
+        let Some(subj_str) = (unsafe { ffi_str(subject, subject_len) }) else { return -1 };
         if let Some(eng) = ENGINE.get() { eng.set_nats_subject(subj_str); 0 } else { -1 }
     })
 }
@@ -163,9 +185,7 @@ pub extern "C" fn sql_audit_set_nats_subject(subject: *const u8, subject_len: i6
 #[no_mangle]
 pub extern "C" fn sql_audit_set_mode(mode: *const u8, mode_len: i64) -> i32 {
     guarded(-1, "sql_audit_set_mode", || {
-        let mode_str = unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(mode, mode_len as usize))
-        };
+        let Some(mode_str) = (unsafe { ffi_str(mode, mode_len) }) else { return -1 };
         if let Some(eng) = ENGINE.get() { eng.set_mode(mode_str); 0 } else { -1 }
     })
 }
@@ -286,11 +306,17 @@ pub extern "C" fn sql_audit_conn_open(conn_id: *const u8, conn_len: i64,
                                          authn_result: *const u8, result_len: i64,
                                          reason: *const u8, reason_len: i64) -> i32 {
     guarded(-1, "sql_audit_conn_open", || {
+        // CRITICAL-fix F: invalid buffers are skipped with a warning — a
+        // record built from garbage would be worse than no record.
+        let bufs = unsafe {
+            (ffi_str(conn_id, conn_len), ffi_str(token, token_len),
+             ffi_str(authn_result, result_len), ffi_str(reason, reason_len))
+        };
+        let (Some(cid), Some(tok), Some(res), Some(rsn)) = bufs else {
+            crate::warnln!("sql_audit: conn_open rejected invalid FFI string args");
+            return 0;
+        };
         if let Some(eng) = ENGINE.get() {
-            let cid = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(conn_id, conn_len as usize)) };
-            let tok = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(token, token_len as usize)) };
-            let res = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(authn_result, result_len as usize)) };
-            let rsn = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(reason, reason_len as usize)) };
             eng.conn_open(cid, tok, res, rsn);
         }
         0
@@ -301,9 +327,18 @@ pub extern "C" fn sql_audit_conn_open(conn_id: *const u8, conn_len: i64,
 pub extern "C" fn sql_audit_capture_stmt(conn_id: *const u8, conn_len: i64,
                                             query: *const u8, query_len: i64) -> i32 {
     guarded(-1, "sql_audit_capture_stmt", || {
+        // CRITICAL-fix F: query is raw BYTES (no UTF-8 requirement); both
+        // buffers must still be real buffers.
+        if conn_id.is_null() || conn_len < 0 || query.is_null() || query_len < 0 {
+            crate::warnln!("sql_audit: capture_stmt rejected invalid FFI buffers");
+            return 0;
+        }
+        let Some(cid) = (unsafe { ffi_str(conn_id, conn_len) }) else {
+            crate::warnln!("sql_audit: capture_stmt rejected invalid conn_id UTF-8");
+            return 0;
+        };
+        let q = unsafe { std::slice::from_raw_parts(query, query_len as usize) };
         if let Some(eng) = ENGINE.get() {
-            let cid = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(conn_id, conn_len as usize)) };
-            let q = unsafe { std::slice::from_raw_parts(query, query_len as usize) };
             eng.capture_with_conn(cid, q);
         }
         0
@@ -339,9 +374,12 @@ pub extern "C" fn sql_audit_get_hook_state() -> i32 {
 pub extern "C" fn sql_audit_sys_event(event_type: *const u8, type_len: i64,
                                       detail: *const u8, detail_len: i64) -> i32 {
     guarded(-1, "sql_audit_sys_event", || {
+        let bufs = unsafe { (ffi_str(event_type, type_len), ffi_str(detail, detail_len)) };
+        let (Some(et), Some(dt)) = bufs else {
+            crate::warnln!("sql_audit: sys_event rejected invalid FFI string args");
+            return 0;
+        };
         if let Some(eng) = ENGINE.get() {
-            let et = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(event_type, type_len as usize)) };
-            let dt = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(detail, detail_len as usize)) };
             eng.sys_event(et, dt);
         }
         0
@@ -359,7 +397,7 @@ pub extern "C" fn sql_audit_conn_reject_add() -> i32 {
 #[no_mangle]
 pub extern "C" fn sql_audit_set_key_file(path: *const u8, path_len: i64) -> i32 {
     guarded(-1, "sql_audit_set_key_file", || {
-        let p = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(path, path_len as usize)) };
+        let Some(p) = (unsafe { ffi_str(path, path_len) }) else { return -1 };
         if let Some(eng) = ENGINE.get() { eng.set_key_file(p) } else { -1 }
     })
 }
@@ -375,9 +413,17 @@ pub extern "C" fn sql_audit_set_nats_confirm(on: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn sql_audit_set_nats_secret_bridge(secret_name: *const u8, name_len: i64) -> i32 {
     guarded(-1, "sql_audit_set_nats_secret_bridge", || {
+        // CRITICAL-fix F (da 9bd90d16's replacement path): NULL+0 stays the
+        // documented "clear" form; a non-empty buffer must be valid UTF-8
+        // and a sane length.
         let sn = unsafe {
             if secret_name.is_null() || name_len == 0 { String::new() }
-            else { std::str::from_utf8_unchecked(std::slice::from_raw_parts(secret_name, name_len as usize)).to_string() }
+            else {
+                match ffi_str(secret_name, name_len) {
+                    Some(s) => s.to_string(),
+                    None => return -1,
+                }
+            }
         };
         if let Some(eng) = ENGINE.get() { eng.set_nats_secret_bridge(&sn) } else { -1 }
     })

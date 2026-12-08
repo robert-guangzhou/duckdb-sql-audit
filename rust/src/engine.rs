@@ -395,25 +395,30 @@ impl AuditEngine {
                 ws_set = true;
             }
             if rt == "CONN" {
-                // CONN record: hash field is token_fp (no query)
+                // CONN record: hash field is the composite (token_fp +
+                // sub_sha256 + sub_prefix_sha256 + trunc flag) — CRITICAL-fix C.
                 let tf = rec.get("token_fp").and_then(|v| v.as_str()).unwrap_or("");
-                if !chain.verify_entry(seq, ts, rt, pr, vd, tf, &effective_prev, eh) { return seq as i64; }
-                // C06 secondary check: sub integrity (r13 pattern, same as
-                // STMT.query_sha256). Invariant: any stored sub is within
-                // the 256-BYTE budget; untruncated subs recompute their
-                // hash, truncated ones cannot (original text unavailable).
-                if let Some(sha) = rec.get("sub_sha256").and_then(|v| v.as_str()) {
-                    let sv = rec.get("sub").and_then(|v| v.as_str());
-                    let trunc = rec.get("sub_truncated").and_then(|v| v.as_bool()).unwrap_or(false);
-                    match (sv, trunc) {
-                        (Some(s), false) => {
-                            if s.len() > 256 || sha256_hex(s.as_bytes()) != sha { return seq as i64; }
+                let s_sha = rec.get("sub_sha256").and_then(|v| v.as_str());
+                let sp_sha = rec.get("sub_prefix_sha256").and_then(|v| v.as_str());
+                let trunc = rec.get("sub_truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+                let hf = crate::chain::conn_hash_field(tf, s_sha, sp_sha, trunc);
+                if !chain.verify_entry(seq, ts, rt, pr, vd, &hf, &effective_prev, eh) { return seq as i64; }
+                // C06 secondary check: sub text vs stored hashes. The prefix
+                // hash covers the STORED text (truncated or not); the full
+                // hash additionally binds untruncated subs. sub without both
+                // hashes (or hashes without sub) is an inconsistent record.
+                let sv = rec.get("sub").and_then(|v| v.as_str());
+                match (sv, s_sha, sp_sha) {
+                    (Some(txt), Some(_), Some(psha)) => {
+                        if txt.len() > 256 || sha256_hex(txt.as_bytes()) != psha { return seq as i64; }
+                        if !trunc {
+                            if let Some(fsha) = s_sha {
+                                if sha256_hex(txt.as_bytes()) != fsha { return seq as i64; }
+                            }
                         }
-                        (Some(s), true) => {
-                            if s.len() > 256 { return seq as i64; }
-                        }
-                        (None, _) => { /* sub absent: sha must be absent too */ }
                     }
+                    (None, None, None) => { /* no sub at all: consistent */ }
+                    _ => return seq as i64,
                 }
             } else if rt == "SYS" {
                 // SYS record: hash field is detail_sha256, verify detail text
@@ -483,13 +488,18 @@ impl AuditEngine {
             let pub_count = bridge.as_ref()
                 .map(|b| b.publish(&subj, &line))
                 .unwrap_or(false);
-            if !pub_count {
-                // Degraded: write local fallback (fixes A1 silent data loss)
+            drop(bridge);
+            if pub_count { return true; }
+            // Degraded: write local fallback (fixes A1 silent data loss).
+            // CRITICAL-fix ③ (da 5bbeb02d residue): count and succeed only
+            // when the fallback append actually landed — the append result
+            // used to be ignored, reporting success with no copy anywhere.
+            let appended = {
                 let mut sink_g = lock_ok(&sink_arc);
-                if let Some(sk) = sink_g.as_mut() { sk.append(&line); }
-                *lock_ok(&counter_arc) += 1;
-            }
-            return true;
+                sink_g.as_mut().map(|sk| sk.append(&line)).unwrap_or(false)
+            };
+            if appended { *lock_ok(&counter_arc) += 1; }
+            return appended;
         }
 
         // Local / Both: chain advance + disk append must be atomic.
@@ -562,7 +572,7 @@ impl AuditEngine {
         let qstr = String::from_utf8_lossy(&msg.query).to_string();
         let written = self.emit_atomic(msg.ts_ms, "STMT", "PASS", &qs, |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 6, "ts_ms": msg.ts_ms,
+                "seq": seq, "schema_ver": 7, "ts_ms": msg.ts_ms,
                 "record_type": "STMT", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": lock_ok(&self.config).principal,
                 "verdict": "PASS", "query_sha256": qs,
@@ -632,6 +642,13 @@ impl AuditEngine {
                 sub_out = Some(s);
             }
         }
+        // CRITICAL-fix C (da 2ea0b439): hash of the STORED (possibly
+        // truncated) sub text. Together with sub_sha256 and the trunc flag
+        // it forms the CONN composite hash field, so verify can check the
+        // stored text even for truncated subs — flipping the flag or
+        // editing the text now breaks the HMAC.
+        let sub_prefix_sha256: Option<String> =
+            sub_out.as_ref().map(|s| sha256_hex(s.as_bytes()));
         // C02: rejection is a connection event of its own; C03 enum (impl
         // fact): ok | reject
         let event = if authn_result == "reject" { "conn_authn_reject" } else { "conn_open" };
@@ -646,17 +663,21 @@ impl AuditEngine {
             "denied".to_string()
         };
 
-        let fp_ref = fp.clone();
-        let written = self.emit_at(true, ts, "CONN", authn_result, &fp_ref, move |seq, prev, hmac| {
+        let fp = fp.clone();
+        // CRITICAL-fix C: CONN hash field is the composite — see chain::conn_hash_field.
+        let hf = crate::chain::conn_hash_field(
+            &fp, sub_sha256.as_deref(), sub_prefix_sha256.as_deref(), sub_truncated);
+        let written = self.emit_at(true, ts, "CONN", authn_result, &hf, move |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 6, "ts_ms": ts,
+                "seq": seq, "schema_ver": 7, "ts_ms": ts,
                 "record_type": "CONN", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": principal,
                 "conn_id": conn_id, "event": event,
                 "authn": authn_result, "verdict": authn_result, "token_fp": fp,
                 "reason": reason,
                 "sub": sub_out, "sub_truncated": sub_truncated,
-                "sub_sha256": sub_sha256, "azp": azp,
+                "sub_sha256": sub_sha256, "sub_prefix_sha256": sub_prefix_sha256,
+                "azp": azp,
             })
         });
         if written {
@@ -685,7 +706,7 @@ impl AuditEngine {
         let ts = now_ms(); // capture once: HMAC and stored ts_ms must match
         let _ = self.emit_atomic(ts, "STMT", "PASS", &qs, |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 6, "ts_ms": ts,
+                "seq": seq, "schema_ver": 7, "ts_ms": ts,
                 "record_type": "STMT", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": lock_ok(&self.config).principal,
                 "verdict": "PASS", "query_sha256": qs,
@@ -760,7 +781,7 @@ impl AuditEngine {
         let principal = lock_ok(&self.config).principal.clone();
         let _ = self.emit_atomic(ts, "SYS", "INFO", &ds_ref, move |seq, prev, hmac| {
             serde_json::json!({
-                "seq": seq, "schema_ver": 6, "ts_ms": ts,
+                "seq": seq, "schema_ver": 7, "ts_ms": ts,
                 "record_type": "SYS", "prev_hash": prev, "entry_hmac": hmac,
                 "principal": principal,
                 "verdict": "INFO", "event_type": et, "detail": dt, "detail_sha256": ds,

@@ -137,13 +137,22 @@ SET sql_audit_mode = 'both';
 SELECT 1;
 ```
 
-### Record schema (v6)
+### Record schema (v7)
 
-Common chain header on every record: `seq, schema_ver(=6), ts_ms,
+Common chain header on every record: `seq, schema_ver(=7), ts_ms,
 record_type(STMT|CONN|SYS), prev_hash, entry_hmac, principal, verdict`.
 Payloads: STMT → `query_sha256/query_len/query` (+`conn_id` when
 attributed); CONN → `conn_id, event, verdict, token_fp, reason, sub,
-sub_truncated, sub_sha256, azp`; SYS → `event_type, detail, detail_sha256`.
+sub_truncated, sub_sha256, sub_prefix_sha256, azp`; SYS → `event_type,
+detail, detail_sha256`.
+
+Chain format v2 (schema_ver 7): the HMAC canonical length-prefixes every
+text field (no concatenation ambiguity), the comparison at verify time is
+constant-time, and CONN records HMAC a composite hash field
+(`token_fp | sub_sha256 | sub_prefix_sha256 | truncation flag`) — editing a
+truncated `sub`, flipping `sub_truncated`, or deleting `sub` breaks the
+chain. Records written by ≤ v2.1.x (schema_ver ≤ 6) do not verify under
+this format.
 
 ## tools/sql_audit_sub.py
 
@@ -155,14 +164,17 @@ per-series tail loss (records on disk above the highest received seq).
 
 ## Tests
 
-- `tests/comprehensive_final.py` — 78 cases: capture/regression, chain
+- `tests/comprehensive_final.py` — 83 cases: capture/regression, chain
   attacks (field tamper / key swap / splice, per series), rotation &
   retention (per series + independence), halt rollback & isolation,
   NATS modes & outage cooldown, attribution, ACL/gatekeeper/quack
   co-existence, auto-rechain, multi-process, crash/oversize, subscriber
   e2e, C-series split (routing, dual topic, independent retention, halt
   isolation, dual anchors, oversize CONN segmentation), parallel-series
-  linearity.
+  linearity, and the critical-fix regression group G15 (delegate-name
+  injection fails closed on both hooks; the dispatch exemption is
+  exact-match only — prefix + trailing payload is audited; truncated-sub
+  tamper / flag flip / sub deletion all detected).
 - `tests/manual_verify_v201.py` — 11 standalone end-to-end cases for
   independent verification (incl. MV-10 C-series split).
 - `tests/p4_integration.py` — 26 cases + 7 documented skips against a
@@ -194,8 +206,11 @@ chain + sink locks.
 - A power-loss-torn **last** record is not locally detectable; cross-end
   detection via `--reconcile`.
 - NATS PUB is fire-and-forget unless `sql_audit_nats_confirm=true`.
-- Truncated `sub` values cannot be hash-reverified (original text is not
-  stored); the stored prefix is byte-budgeted to ≤256B.
+- Truncated `sub` values cannot be hash-reverified against the ORIGINAL text
+  (it is not stored); since v2.2 the stored prefix is itself hash-bound into
+  the HMAC composite, so editing the stored prefix, flipping the truncation
+  flag or deleting `sub` breaks the chain. The prefix is byte-budgeted to
+  ≤256B.
 - C08–C12 (server_uri / client ip / host / version / platform) require
   upstream quack callback changes; recorded as null today.
 - **Windows**: 0700/0600 permission bits are not enforced (use NTFS ACLs

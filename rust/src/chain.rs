@@ -160,8 +160,10 @@ impl AuditChain {
     }
 
     /// Build the next record in the chain.
-    /// canonical = "seq|ts|record_type|principal|verdict|query_sha256|prev_hash"
-    /// entry_hmac = HMAC(key, canonical)
+    /// canonical v2 (schema_ver 7, CRITICAL-fix C+E): text fields are
+    /// byte-length-prefixed, so a field containing '|' can no longer shift
+    /// a field boundary (the v1 plain concatenation was ambiguous — da
+    /// d60fba5d). entry_hmac = HMAC(key, canonical).
     /// prev_hash MUST be inside the HMAC: otherwise an attacker can delete a
     /// record and rewire the successor's prev_hash field with all HMACs still
     /// verifying (splice attack, proven 2026-11-13).
@@ -172,16 +174,14 @@ impl AuditChain {
         self.seal_entry(self.seq, ts_ms, record_type, principal, verdict, query_sha256)
     }
 
-    /// Seal a record at an EXTERNALLY allocated seq. The engine shares one
-    /// global seq counter across the S-chain (STMT/SYS) and C-chain (CONN):
-    /// each series' prev_hmac closes within itself, but seq stays a global
-    /// timeline (a CONN record's seq locates it among all records).
+    /// Seal a record at an EXTERNALLY allocated seq (unit tests / future
+    /// external-seq scenarios; production paths use build_entry).
     pub fn seal_entry(&mut self, seq: u64, ts_ms: i64, record_type: &str,
                       principal: &str, verdict: &str,
                       query_sha256: &str) -> (u64, String) {
         debug_assert!(seq > self.seq, "seal_entry requires forward seq");
-        let canonical = format!("{}|{}|{}|{}|{}|{}|{}",
-            seq, ts_ms, record_type, principal, verdict, query_sha256, self.prev_hmac);
+        let canonical = canonical_v2(
+            seq, ts_ms, record_type, principal, verdict, query_sha256, &self.prev_hmac);
         let hmac = self.key.hmac_hex(canonical.as_bytes());
         self.seq = seq;
         self.prev_hmac = hmac.clone();
@@ -193,11 +193,70 @@ impl AuditChain {
                         principal: &str, verdict: &str,
                         query_sha256: &str, prev_hash: &str,
                         entry_hmac: &str) -> bool {
-        let canonical = format!("{}|{}|{}|{}|{}|{}|{}",
+        let canonical = canonical_v2(
             seq, ts_ms, record_type, principal, verdict, query_sha256, prev_hash);
         let expected = self.key.hmac_hex(canonical.as_bytes());
-        expected == entry_hmac
+        ct_eq(&expected, entry_hmac)
     }
+}
+
+/// canonical v2: "seq|ts|{len}:{record_type}|{len}:{principal}|{len}:{verdict}
+/// |{len}:{hash_field}|{len}:{prev_hash}". Numeric fields are bare digits;
+/// every text field is byte-length-prefixed so '|' inside a value cannot
+/// move a boundary.
+fn canonical_v2(seq: u64, ts_ms: i64, record_type: &str, principal: &str,
+                verdict: &str, hash_field: &str, prev_hash: &str) -> String {
+    fn lp(out: &mut String, s: &str) {
+        out.push_str(&s.len().to_string());
+        out.push(':');
+        out.push_str(s);
+    }
+    let mut c = String::with_capacity(96);
+    c.push_str(&seq.to_string());
+    c.push('|');
+    c.push_str(&ts_ms.to_string());
+    c.push('|');
+    lp(&mut c, record_type);
+    c.push('|');
+    lp(&mut c, principal);
+    c.push('|');
+    lp(&mut c, verdict);
+    c.push('|');
+    lp(&mut c, hash_field);
+    c.push('|');
+    lp(&mut c, prev_hash);
+    c
+}
+
+/// CONN composite hash field (CRITICAL-fix C, schema_ver 7): binds token_fp,
+/// the full-sub hash, the STORED-prefix hash and the truncation flag into
+/// the HMAC. Flipping sub_truncated or editing a truncated sub used to pass
+/// verify because none of them were covered (da 2ea0b439).
+pub fn conn_hash_field(token_fp: &str, sub_sha256: Option<&str>,
+                       sub_prefix_sha256: Option<&str>, sub_truncated: bool) -> String {
+    fn lp(s: Option<&str>) -> String {
+        match s {
+            Some(x) => format!("{}:{}", x.len(), x),
+            None => "-".to_string(), // absent ≠ empty string
+        }
+    }
+    format!("{}|{}|{}|{}",
+            lp(Some(token_fp)), lp(sub_sha256), lp(sub_prefix_sha256),
+            if sub_truncated { 1 } else { 0 })
+}
+
+/// Constant-time equality for the HMAC check (CRITICAL-fix D, da a87d9f54):
+/// `==` returns at the first differing byte, which leaks a prefix-match
+/// oracle when verification is repeatedly invoked on attacker-modified
+/// records. Compare lengths first, then XOR-accumulate.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() { return false; }
+    let mut diff: u8 = 0;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -245,5 +304,43 @@ mod tests {
         assert!(c.verify_entry(7, 42, "CONN", "u", "ok", "fp", ZERO_HASH, &h));
         assert!(!c.verify_entry(8, 42, "CONN", "u", "ok", "fp", ZERO_HASH, &h));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // TU-1 (CRITICAL-fix E): the v1 plain concatenation was ambiguous when a
+    // text field contained '|' — different field tuples produced one
+    // canonical string. Length prefixes must make that unconstructible.
+    #[test]
+    fn canonical_v2_disambiguates_pipe_in_fields() {
+        let a = canonical_v2(1, 1, "STMT", "a|v", "P", "q1", ZERO_HASH);
+        let b = canonical_v2(1, 1, "STMT", "a", "v|P", "q1", ZERO_HASH);
+        assert_ne!(a, b);
+        // round-trip determinism: same fields, same canonical
+        assert_eq!(a, canonical_v2(1, 1, "STMT", "a|v", "P", "q1", ZERO_HASH));
+        // '|' + ':' inside a value stay inert
+        let c = canonical_v2(2, 2, "SYS", "x:1|y", "INFO", "d1", ZERO_HASH);
+        assert!(c.contains("5:x:1|y"));
+    }
+
+    // TU-2 (CRITICAL-fix C): the CONN composite hash field separates the
+    // full-sub hash, stored-prefix hash and truncation flag — every
+    // single-field change must change the composite.
+    #[test]
+    fn conn_hash_field_composite_is_unambiguous() {
+        let base = conn_hash_field("abcd1234", Some("ffff"), Some("ffff"), false);
+        assert_eq!(base, conn_hash_field("abcd1234", Some("ffff"), Some("ffff"), false));
+        assert_ne!(base, conn_hash_field("abcd1235", Some("ffff"), Some("ffff"), false));
+        assert_ne!(base, conn_hash_field("abcd1234", Some("fffe"), Some("ffff"), false));
+        assert_ne!(base, conn_hash_field("abcd1234", Some("ffff"), Some("fffe"), false));
+        assert_ne!(base, conn_hash_field("abcd1234", Some("ffff"), Some("ffff"), true));
+        assert_ne!(base, conn_hash_field("abcd1234", None, None, false));
+    }
+
+    // TU-3 (CRITICAL-fix D): constant-time compare is behaviorally correct.
+    #[test]
+    fn ct_eq_matches_and_differs() {
+        assert!(ct_eq("deadbeef", "deadbeef"));
+        assert!(!ct_eq("deadbeef", "deadbeeE"));
+        assert!(!ct_eq("deadbeef", "deadbeef0"));
+        assert!(ct_eq("", ""));
     }
 }

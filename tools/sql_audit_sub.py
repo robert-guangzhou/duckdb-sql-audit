@@ -35,13 +35,30 @@ class NatsSubscriber:
         host_port = url.replace("nats://", "")
         if ":" not in host_port:
             host_port += ":4222"
+        # Auth: userinfo form nats://<token>@host:port (or user:pass — the
+        # password is the token, nats_rw style). Bare host:port = no auth.
+        auth_token = None
+        if "@" in host_port:
+            creds, host_port = host_port.rsplit("@", 1)
+            auth_token = creds.split(":", 1)[-1]
         self.sock = socket.create_connection(tuple(host_port.rsplit(":", 1)), timeout=5)
         self.buf = b""
         self._read_line()  # INFO
         sbytes = subject.encode()
+        connect_opts = {"verbose": False, "pedantic": False}
+        if auth_token:
+            connect_opts["auth_token"] = auth_token
+        # Auth handshake first when a token is configured: the server closes
+        # unauthenticated SUB/PUB otherwise.
+        if auth_token:
+            self.sock.sendall(("CONNECT %s\r\nPING\r\n"
+                               % json.dumps(connect_opts)).encode())
+            pong = self._read_line(block_timeout=5.0)
+            if pong is None or "PONG" not in pong:
+                raise SystemExit("NATS auth failed (no PONG after CONNECT): %r" % pong)
         # S-series (STMT/SYS) + C-series (CONN): separate records and anchor
         # subjects per series; sid-scoped reassembly stays per-series below.
-        self.sock.sendall(b'CONNECT {"verbose":false}\r\n'
+        self.sock.sendall(("CONNECT %s\r\n" % json.dumps(connect_opts)).encode() +
                           b'SUB ' + sbytes + b' 1\r\n'
                           b'SUB ' + sbytes + b'.anchor 2\r\n'
                           b'SUB ' + sbytes + b'.conn 3\r\n'
@@ -143,18 +160,36 @@ def load_key(path):
     return data
 
 
+def _lp(s):
+    """Length-prefixed field: 'len:value' (canonical v2, schema_ver 7)."""
+    s = s if isinstance(s, str) else ""
+    return "%d:%s" % (len(s.encode()), s)
+
+
+def _conn_hash_field(rec):
+    """CONN composite (schema_ver 7): token_fp | sub_sha256 | sub_prefix_sha256 | trunc."""
+    def lp_opt(v):
+        return "-" if v is None else _lp(v)
+    return "%s|%s|%s|%d" % (
+        _lp(rec.get("token_fp") or ""),
+        lp_opt(rec.get("sub_sha256")),
+        lp_opt(rec.get("sub_prefix_sha256")),
+        1 if rec.get("sub_truncated") else 0)
+
+
 def verify_record_hmac(rec, key):
-    """v5 canonical: seq|ts|record_type|principal|verdict|hash_field|prev_hash"""
+    """canonical v2 (schema_ver 7): every text field byte-length-prefixed;
+    CONN records use the composite hash field. Mirrors rust/src/chain.rs."""
     rt = rec.get("record_type")
     if rt == "CONN":
-        hf = rec.get("token_fp", "")
+        hf = _conn_hash_field(rec)
     elif rt == "SYS":
         hf = rec.get("detail_sha256", "")
     else:
         hf = rec.get("query_sha256", "")
     canon = "%s|%s|%s|%s|%s|%s|%s" % (
-        rec.get("seq"), rec.get("ts_ms"), rt, rec.get("principal", ""),
-        rec.get("verdict", ""), hf, rec.get("prev_hash", ""))
+        rec.get("seq"), rec.get("ts_ms"), _lp(rt), _lp(rec.get("principal") or ""),
+        _lp(rec.get("verdict") or ""), _lp(hf), _lp(rec.get("prev_hash") or ""))
     expect = hmac_mod.new(key, canon.encode(), hashlib.sha256).hexdigest()
     if expect != rec.get("entry_hmac"):
         return False

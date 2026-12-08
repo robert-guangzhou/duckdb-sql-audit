@@ -1289,6 +1289,146 @@ c_rst14.execute("SET GLOBAL sql_audit_conn_retention_files=32")
 c_rst14.execute("SET GLOBAL sql_audit_conn_retention_policy='prune'")
 c_rst14.close()
 
+# === G15: CRITICAL-fix regression (da-issues 2026-12-08) ===
+# A: delegate-name SQL injection -> fail-closed; B: dispatch exemption is
+# exact-match only; C: CONN sub integrity under the composite hash field.
+import base64 as _b64
+def _jwt15(sub_text):
+    def enc(d):
+        return _b64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+    return enc({"alg": "none"}) + "." + enc({"sub": sub_text, "azp": "cli-15"}) + ".sig"
+
+_INJECT = ("upper(?) AS a, (SELECT count(*) FROM duckdb_tables()) AS inj15, "
+           "upper(?) AS b, upper(?) AS c --")
+
+# G15-inject-authn: injection payload in the delegate setting must fail closed
+D15a = DROOT + "/sql_audit_c15a"
+drain()
+shutil.rmtree(D15a, ignore_errors=True)
+ca = fresh()
+ca.execute("SET GLOBAL sql_audit_path='%s'" % D15a)
+ca.execute("SET GLOBAL sql_audit_hook_delegate_authn='%s'" % _INJECT)
+r_inj = ca.execute("SELECT sql_audit_authn_chain('cid15', 'tok', 'tok')").fetchone()[0]
+drain()
+recs_a = get_records(D15a)
+sys_ev = [r for r in recs_a if r.get("record_type") == "SYS" and r.get("event_type") == "delegate_invalid"]
+conns_a = [r for r in recs_a if r.get("record_type") == "CONN"]
+va = ca.execute("SELECT * FROM sql_audit_verify()").fetchone()
+ca.close()
+verdict("G15-inject-authn",
+        r_inj is False and len(sys_ev) >= 1
+        and any(r.get("authn") == "reject" and r.get("reason") == "delegate_invalid" for r in conns_a)
+        and va[0] is True and va[5] is True,
+        "returned=%s sys_events=%d reject_conn=%s chains s=%s/c=%s" % (
+            r_inj, len(sys_ev),
+            any(r.get("reason") == "delegate_invalid" for r in conns_a), va[0], va[5]))
+
+# G15-inject-authz: same surface on the authz side -> statement fails (deny)
+D15z = DROOT + "/sql_audit_c15z"
+drain()
+shutil.rmtree(D15z, ignore_errors=True)
+cz = fresh()
+cz.execute("SET GLOBAL sql_audit_path='%s'" % D15z)
+cz.execute("SET GLOBAL sql_audit_hook_delegate_authz='%s'" % _INJECT)
+az_raised = False
+az_msg = ""
+try:
+    cz.execute("SELECT sql_audit_authz_chain('cid15z', 'SELECT 1')")
+except Exception as e:
+    az_raised = True
+    az_msg = str(e)
+drain()
+sys_z = [r for r in get_records(D15z)
+         if r.get("record_type") == "SYS" and r.get("event_type") == "delegate_invalid"]
+vz = cz.execute("SELECT * FROM sql_audit_verify()").fetchone()
+cz.close()
+verdict("G15-inject-authz",
+        az_raised and "rejected" in az_msg and len(sys_z) >= 1
+        and vz[0] is True and vz[5] is True,
+        "raised=%s msg_has_rejected=%s sys_events=%d chains s=%s/c=%s" % (
+            az_raised, "rejected" in az_msg, len(sys_z), vz[0], vz[5]))
+
+# G15-prefix: dispatch prefix + trailing payload IS audited now (bypass closed)
+D15p = DROOT + "/sql_audit_c15p"
+drain()
+shutil.rmtree(D15p, ignore_errors=True)
+cp = fresh()
+cp.execute("SET GLOBAL sql_audit_path='%s'" % D15p)
+cp.execute("select sql_audit_authn_chain(?, ?, ?) as z, 'G15-RIDDEN-PAYLOAD' as w",
+           ['cid15p', 'tok', 'tok']).fetchone()
+drain()
+hits = [r for r in get_records(D15p)
+        if r.get("record_type") == "STMT" and "G15-RIDDEN-PAYLOAD" in (r.get("query") or "")]
+vp = cp.execute("SELECT * FROM sql_audit_verify()").fetchone()
+cp.close()
+verdict("G15-prefix", len(hits) >= 1 and vp[0] is True and vp[5] is True,
+        "audited_stmts=%d chains s=%s/c=%s (pre-fix this was 0 = audit bypass)" % (
+            len(hits), vp[0], vp[5]))
+
+# G15-dispatch: the EXACT placeholder forms stay exempt (quack dispatch path)
+D15d = DROOT + "/sql_audit_c15d"
+drain()
+shutil.rmtree(D15d, ignore_errors=True)
+cd = fresh()
+cd.execute("SET GLOBAL sql_audit_path='%s'" % D15d)
+cd.execute("select sql_audit_authn_chain(?, ?, ?)", ['cid15d', 'tok', 'tok']).fetchone()
+cd.execute("select sql_audit_authz_chain(?,?)", ['cid15d2', 'SELECT 1']).fetchone()
+drain()
+stmts_d = [r for r in get_records(D15d) if r.get("record_type") == "STMT"
+           and "sql_audit_auth" in (r.get("query") or "")]
+vd = cd.execute("SELECT * FROM sql_audit_verify()").fetchone()
+cd.close()
+verdict("G15-dispatch", len(stmts_d) == 0 and vd[0] is True and vd[5] is True,
+        "exempt_stmts=%d (both spacing variants) chains s=%s/c=%s" % (
+            len(stmts_d), vd[0], vd[5]))
+
+# G15-sub-trunc: >256B sub truncation + tamper variants all detected
+D15s = DROOT + "/sql_audit_c15s"
+drain()
+shutil.rmtree(D15s, ignore_errors=True)
+cs = fresh()
+cs.execute("SET GLOBAL sql_audit_path='%s'" % D15s)
+LONG_SUB = "user-" + "审计长" * 120          # multi-byte, well over 256 bytes
+cs.execute("SELECT sql_audit_authn_chain('cid15s', ?, 'v')", [_jwt15(LONG_SUB)]).fetchone()
+drain()
+cf_s = sorted(f for f in os.listdir(D15s) if f.startswith("conn-"))[0]
+path_s = os.path.join(D15s, cf_s)
+orig_s = [json.loads(l) for l in open(path_s, encoding="utf-8") if l.strip()]
+rec_s = orig_s[0]
+v0 = cs.execute("SELECT * FROM sql_audit_verify()").fetchone()
+ok_base = (rec_s.get("sub_truncated") is True
+           and 0 < len(rec_s.get("sub") or "") <= 256
+           and rec_s.get("sub_prefix_sha256")
+           and v0[5] is True and v0[0] is True)
+
+def _tamper15(mut):
+    recs_t = [json.loads(json.dumps(r)) for r in orig_s]
+    mut(recs_t[0])
+    open(path_s, "w", encoding="utf-8").write(
+        chr(10).join(json.dumps(r) for r in recs_t) + chr(10))
+    return cs.execute("SELECT * FROM sql_audit_verify()").fetchone()
+
+v_txt = _tamper15(lambda r: r.__setitem__("sub", "x" * 100))            # edit truncated sub
+v_flg = _tamper15(lambda r: r.__setitem__("sub_truncated", False))      # flip the flag
+v_del = _tamper15(lambda r: r.pop("sub"))                               # delete sub
+open(path_s, "w", encoding="utf-8").write(
+    chr(10).join(json.dumps(r) for r in orig_s) + chr(10))              # restore
+v_rst = cs.execute("SELECT * FROM sql_audit_verify()").fetchone()
+cs.close()
+verdict("G15-sub-trunc",
+        ok_base and v_txt[5] is False and v_txt[6] == 1
+        and v_flg[5] is False and v_flg[6] == 1
+        and v_del[5] is False and v_del[6] == 1
+        and v_rst[5] is True,
+        "base(trunc=%s len<=256=%s prefix_sha=%s) tamper txt=%s/%s flg=%s/%s del=%s/%s restore=%s" % (
+            rec_s.get("sub_truncated"),
+            0 < len(rec_s.get("sub") or "") <= 256,
+            bool(rec_s.get("sub_prefix_sha256")),
+            v_txt[5], v_txt[6], v_flg[5], v_flg[6], v_del[5], v_del[6], v_rst[5]))
+
+for _dd in [D15a, D15z, D15p, D15d, D15s]:
+    shutil.rmtree(_dd, ignore_errors=True)
+
 # === SUMMARY ===
 log("\n" + "=" * 70)
 log("  FINAL SUMMARY")
