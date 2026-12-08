@@ -1,9 +1,15 @@
 use crate::chain::{AuditChain, sha256_hex};
 use crate::sink_local::{LocalSink, SinkConfig, RetentionPolicy};
 use crate::sink_bridge::BridgeSink;
+use crate::ffi_guard::lock_ok;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use crossbeam_channel::Receiver;
+
+// Test hook (same gating style as SQL_AUDIT_INJECT_PANIC in lib.rs): the env
+// is read once per process; fires at most once per process.
+static LOCKED_HOOK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static LOCKED_HOOK_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct CaptureMsg {
     pub query: Vec<u8>,
@@ -147,7 +153,7 @@ impl AuditEngine {
         let dir = std::path::PathBuf::from(path);
         if let Err(_) = std::fs::create_dir_all(&dir) { return -1; }
         let (mb, rf, rp, crf, crp, cfg_snap) = {
-            let cfg = self.config.lock().unwrap();
+            let cfg = lock_ok(&self.config);
             (cfg.max_file_mb, cfg.retention_files, cfg.retention_policy.clone(),
              cfg.conn_retention_files, cfg.conn_retention_policy.clone(), cfg.clone())
         };
@@ -158,8 +164,8 @@ impl AuditEngine {
         // swap; the flock serializes against OTHER PROCESSES.
         // --- S series ---
         {
-            let mut chain_g = self.chain.lock().unwrap();
-            let mut sink_g = self.sink.lock().unwrap();
+            let mut chain_g = lock_ok(&self.chain);
+            let mut sink_g = lock_ok(&self.sink);
             let _dlock = crate::sink_local::DirLock::acquire(&dir);
             match LocalSink::new(SinkConfig { dir: dir.clone(), max_file_mb: mb,
                                               retention_files: rf, retention_policy: rp,
@@ -172,20 +178,20 @@ impl AuditEngine {
                             *chain_g = Some(ch);
                             *sink_g = Some(sk);
                             // re-apply the disk watermark guard after the swap
-                            let dfg = *self.disk_free_pct.lock().unwrap();
+                            let dfg = *lock_ok(&self.disk_free_pct);
                             if let Some(sk2) = sink_g.as_mut() { sk2.set_disk_free_pct(dfg); }
-                            *self.record_count.lock().unwrap() = c;
+                            *lock_ok(&self.record_count) = c;
                         }
-                        Err(e) => { eprintln!("sql_audit: S-series chain init failed: {}", e); return -1; }
+                        Err(e) => { crate::warnln!("sql_audit: S-series chain init failed: {}", e); return -1; }
                     }
                 }
-                Err(e) => { eprintln!("sql_audit: S-series sink init failed: {}", e); return -1; },
+                Err(e) => { crate::warnln!("sql_audit: S-series sink init failed: {}", e); return -1; },
             }
         }
         // --- C series ---
         {
-            let mut chain_g = self.conn_chain.lock().unwrap();
-            let mut sink_g = self.conn_sink.lock().unwrap();
+            let mut chain_g = lock_ok(&self.conn_chain);
+            let mut sink_g = lock_ok(&self.conn_sink);
             let _dlock = crate::sink_local::DirLock::acquire(&dir);
             match LocalSink::new(SinkConfig { dir: dir.clone(), max_file_mb: mb,
                                               retention_files: crf, retention_policy: crp,
@@ -198,39 +204,39 @@ impl AuditEngine {
                             *chain_g = Some(ch);
                             *sink_g = Some(sk);
                             // disk guard applies to both sinks
-                            let dfg = *self.disk_free_pct.lock().unwrap();
+                            let dfg = *lock_ok(&self.disk_free_pct);
                             if let Some(sk2) = sink_g.as_mut() { sk2.set_disk_free_pct(dfg); }
-                            *self.conn_record_count.lock().unwrap() = c;
+                            *lock_ok(&self.conn_record_count) = c;
                         }
-                        Err(e) => { eprintln!("sql_audit: C-series chain init failed: {}", e); return -1; }
+                        Err(e) => { crate::warnln!("sql_audit: C-series chain init failed: {}", e); return -1; }
                     }
                 }
-                Err(e) => { eprintln!("sql_audit: C-series sink init failed: {}", e); return -1; },
+                Err(e) => { crate::warnln!("sql_audit: C-series sink init failed: {}", e); return -1; },
             }
         }
-        eprintln!("sql_audit: path switched to {}", dir.display());
+        crate::warnln!("sql_audit: path switched to {}", dir.display());
         0
     }
 
     pub fn set_max_file_mb(&self, mb: u64) {
         // rotation size is shared by BOTH series (only retention differs)
-        if let Some(s) = self.sink.lock().unwrap().as_mut() { s.set_max_file_mb(mb); }
-        if let Some(s) = self.conn_sink.lock().unwrap().as_mut() { s.set_max_file_mb(mb); }
+        if let Some(s) = lock_ok(&self.sink).as_mut() { s.set_max_file_mb(mb); }
+        if let Some(s) = lock_ok(&self.conn_sink).as_mut() { s.set_max_file_mb(mb); }
     }
     pub fn set_retention_files(&self, c: usize) {
-        if let Some(s) = self.sink.lock().unwrap().as_mut() { s.set_retention_files(c); }
+        if let Some(s) = lock_ok(&self.sink).as_mut() { s.set_retention_files(c); }
     }
     pub fn set_retention_policy(&self, p: RetentionPolicy) {
-        if let Some(s) = self.sink.lock().unwrap().as_mut() { s.set_retention_policy(p); }
+        if let Some(s) = lock_ok(&self.sink).as_mut() { s.set_retention_policy(p); }
     }
     pub fn set_nats_subject(&self, s: &str) {
         // The subject is used in the bridge SQL; whitespace/CRLF would allow
         // injection. Reject and keep the previous subject.
         if s.chars().any(|c| c.is_whitespace()) {
-            eprintln!("sql_audit: invalid nats subject (whitespace/CRLF rejected): {:?}", s);
+            crate::warnln!("sql_audit: invalid nats subject (whitespace/CRLF rejected): {:?}", s);
             return;
         }
-        self.config.lock().unwrap().nats_subject = s.to_string();
+        lock_ok(&self.config).nats_subject = s.to_string();
     }
 
     /// Externalized chain key (L1). Takes effect for chain construction on
@@ -238,17 +244,17 @@ impl AuditEngine {
     /// supported (records signed by the old key would fail verify).
     pub fn set_key_file(&self, path: &str) -> i32 {
         if path.is_empty() {
-            self.config.lock().unwrap().key_file = None;
+            lock_ok(&self.config).key_file = None;
             return 0;
         }
         let pb = std::path::Path::new(path);
         match crate::chain::ChainKey::load_or_create_at(pb) {
             Ok(_) => {
-                self.config.lock().unwrap().key_file = Some(path.to_string());
+                lock_ok(&self.config).key_file = Some(path.to_string());
                 0
             }
             Err(e) => {
-                eprintln!("sql_audit: key file error: {}", e);
+                crate::warnln!("sql_audit: key file error: {}", e);
                 -1
             }
         }
@@ -256,7 +262,7 @@ impl AuditEngine {
 
     /// NATS publish confirmation (L3): passed to nats_rw's confirm param.
     pub fn set_nats_confirm(&self, on: bool) {
-        self.config.lock().unwrap().nats_confirm = on;
+        lock_ok(&self.config).nats_confirm = on;
         // BridgeSink's confirm is read at publish time from the field —
         // need &mut to update it; reconnect_bridge recreates with new value
         self.reconnect_bridge();
@@ -267,44 +273,44 @@ impl AuditEngine {
             _ => AuditMode::Local,
         };
         let needs_nats = (m == AuditMode::Nats) || (m == AuditMode::Both);
-        self.config.lock().unwrap().mode = m;
-        if needs_nats && self.nats_sink.lock().unwrap().is_none() { self.reconnect_bridge(); }
+        lock_ok(&self.config).mode = m;
+        if needs_nats && lock_ok(&self.nats_sink).is_none() { self.reconnect_bridge(); }
     }
 
     /// Set the nats_rw secret name for the bridge (replaces set_nats_auth).
     pub fn set_nats_secret_bridge(&self, secret_name: &str) -> i32 {
-        self.config.lock().unwrap().nats_secret_name = Some(secret_name.to_string());
+        lock_ok(&self.config).nats_secret_name = Some(secret_name.to_string());
         self.reconnect_bridge();
         0
     }
 
     fn reconnect_bridge(&self) {
         let (confirm, secret) = {
-            let cfg = self.config.lock().unwrap();
+            let cfg = lock_ok(&self.config);
             (cfg.nats_confirm, cfg.nats_secret_name.clone().unwrap_or_default())
         };
         // Drop old bridge sink and create fresh (actual NATS connection
         // is managed by nats_rw, not by us)
-        *self.nats_sink.lock().unwrap() = Some(BridgeSink::new(secret, confirm));
+        *lock_ok(&self.nats_sink) = Some(BridgeSink::new(secret, confirm));
     }
 
     pub fn nats_published(&self) -> i64 {
-        self.nats_sink.lock().unwrap().as_ref().map(|n| n.get_published()).unwrap_or(0)
+        lock_ok(&self.nats_sink).as_ref().map(|n| n.get_published()).unwrap_or(0)
     }
     pub fn nats_errors(&self) -> i64 {
-        self.nats_sink.lock().unwrap().as_ref().map(|n| n.get_errors()).unwrap_or(0)
+        lock_ok(&self.nats_sink).as_ref().map(|n| n.get_errors()).unwrap_or(0)
     }
     pub fn is_halted(&self) -> bool {
-        self.sink.lock().unwrap().as_ref().map(|s| s.is_halted()).unwrap_or(false)
+        lock_ok(&self.sink).as_ref().map(|s| s.is_halted()).unwrap_or(false)
     }
     pub fn file_count(&self) -> i64 {
-        self.sink.lock().unwrap().as_ref().map(|s| s.file_count()).unwrap_or(0)
+        lock_ok(&self.sink).as_ref().map(|s| s.file_count()).unwrap_or(0)
     }
     pub fn flush(&self, _: i64) -> i32 {
-        if let Some(s) = self.sink.lock().unwrap().as_ref() { s.flush(); }
+        if let Some(s) = lock_ok(&self.sink).as_ref() { s.flush(); }
         0
     }
-    pub fn record_count(&self) -> i64 { *self.record_count.lock().unwrap() as i64 }
+    pub fn record_count(&self) -> i64 { *lock_ok(&self.record_count) as i64 }
 
     pub fn verify_chain(&self, head_out: Option<&mut [u8]>,
                         window_start_out: Option<&mut i64>,
@@ -328,15 +334,15 @@ impl AuditEngine {
         // them the other way here, and never read files under a lock — a
         // multi-GB verify must not stall the consumer thread).
         let dir = {
-            let sink_g = self.sink.lock().unwrap();
+            let sink_g = lock_ok(&self.sink);
             match sink_g.as_ref() { Some(s) => s.dir().to_path_buf(), None => return -2 }
         };
         let ckb = {
-            let chain_g = self.chain.lock().unwrap();
+            let chain_g = lock_ok(&self.chain);
             match chain_g.as_ref() { Some(c) => c.key_bytes(), None => return -2 }
         };
         // Key source follows the engine config (externalized key, L1).
-        let key_path = self.config.lock().unwrap().key_file.clone();
+        let key_path = lock_ok(&self.config).key_file.clone();
         let dk = match resolve_key(&dir, key_path.as_deref()) { Ok(k) => k, Err(_) => return -2 };
         if dk.key_bytes() != ckb { return -1; }
         let records = {
@@ -356,7 +362,7 @@ impl AuditEngine {
         if let Some(o) = disk_total_out { *o = records.len() as i64; }
         // verify_entry is a pure function of the key, so a fresh chain (seq 0)
         // verifies stored entries without touching live chain state.
-        let chain = match new_chain(&self.config.lock().unwrap().clone(), &dir, 0, None) {
+        let chain = match new_chain(&lock_ok(&self.config).clone(), &dir, 0, None) {
             Ok(c) => c, Err(_) => return -2,
         };
         // Segment-head semantics: under retention prune the oldest files are
@@ -447,7 +453,7 @@ impl AuditEngine {
                    hash_field: &str, mk_record: F) -> bool
     where F: FnOnce(u64, String, String) -> serde_json::Value {
         let (mode, subj, principal) = {
-            let cfg = self.config.lock().unwrap();
+            let cfg = lock_ok(&self.config);
             (cfg.mode.clone(), cfg.nats_subject.clone(), cfg.principal.clone())
         };
         if mode == AuditMode::Off { return false; }
@@ -463,7 +469,7 @@ impl AuditEngine {
             // nats-only via bridge: publish through nats_rw; if degraded,
             // fall back to local file so the record is never silently lost
             let line = {
-                let mut chain_g = chain_arc.lock().unwrap();
+                let mut chain_g = lock_ok(&chain_arc);
                 match chain_g.as_mut() {
                     Some(c) => {
                         let prev = c.chain_head().to_string();
@@ -473,15 +479,15 @@ impl AuditEngine {
                     None => return false,
                 }
             };
-            let bridge = self.nats_sink.lock().unwrap();
+            let bridge = lock_ok(&self.nats_sink);
             let pub_count = bridge.as_ref()
                 .map(|b| b.publish(&subj, &line))
                 .unwrap_or(false);
             if !pub_count {
                 // Degraded: write local fallback (fixes A1 silent data loss)
-                let mut sink_g = sink_arc.lock().unwrap();
+                let mut sink_g = lock_ok(&sink_arc);
                 if let Some(sk) = sink_g.as_mut() { sk.append(&line); }
-                *counter_arc.lock().unwrap() += 1;
+                *lock_ok(&counter_arc) += 1;
             }
             return true;
         }
@@ -492,9 +498,21 @@ impl AuditEngine {
         // chain linear instead of forking it. Lock order chain→sink→flock
         // matches set_output_dir.
         let (line, written) = {
-            let mut chain_g = chain_arc.lock().unwrap();
+            let mut chain_g = lock_ok(&chain_arc);
             let c = match chain_g.as_mut() { Some(c) => c, None => return false };
-            let mut sink_g = sink_arc.lock().unwrap();
+            let mut sink_g = lock_ok(&sink_arc);
+            // Test hook: panics ONCE while the chain + sink guards are held,
+            // before the dir lock and before any state changes — a
+            // deterministic stand-in for a panic escaping from under these
+            // two locks (e.g. the disk-guard log write).
+            if !conn
+                && *LOCKED_HOOK.get_or_init(|| {
+                    std::env::var("SQL_AUDIT_INJECT_PANIC_LOCKED").as_deref() == Ok("1")
+                })
+                && !LOCKED_HOOK_FIRED.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("injected: under chain+sink locks in emit_at");
+            }
             let dir = match sink_g.as_ref() { Some(sk) => sk.dir().to_path_buf(), None => return false };
             let dlock = crate::sink_local::DirLock::acquire(&dir);
             if let Some((tseq, thead)) = LocalSink::read_tail_prefixed(&dir, prefix) {
@@ -523,9 +541,9 @@ impl AuditEngine {
             (line, ok)
         };
         if written {
-            *counter_arc.lock().unwrap() += 1;
+            *lock_ok(&counter_arc) += 1;
             if mode == AuditMode::Both {
-                let bridge = self.nats_sink.lock().unwrap();
+                let bridge = lock_ok(&self.nats_sink);
                 if let Some(b) = bridge.as_ref() { b.publish(&subj, &line); }
             }
         }
@@ -546,7 +564,7 @@ impl AuditEngine {
             serde_json::json!({
                 "seq": seq, "schema_ver": 6, "ts_ms": msg.ts_ms,
                 "record_type": "STMT", "prev_hash": prev, "entry_hmac": hmac,
-                "principal": self.config.lock().unwrap().principal,
+                "principal": lock_ok(&self.config).principal,
                 "verdict": "PASS", "query_sha256": qs,
                 "query_len": msg.query.len(), "query": qstr,
             })
@@ -554,17 +572,17 @@ impl AuditEngine {
         // Anchor (chain-head publication) — only when a record was actually
         // written and NATS output is active
         if written {
-            let should = { let mut ac = self.anchor_counter.lock().unwrap(); *ac += 1; *ac % 100 == 0 };
+            let should = { let mut ac = lock_ok(&self.anchor_counter); *ac += 1; *ac % 100 == 0 };
             if should {
                 let (mode, subj) = {
-                    let cfg = self.config.lock().unwrap();
+                    let cfg = lock_ok(&self.config);
                     (cfg.mode.clone(), cfg.nats_subject.clone())
                 };
                 if mode == AuditMode::Nats || mode == AuditMode::Both {
-                    let head = self.chain.lock().unwrap().as_ref().map(|c| c.chain_head().to_string()).unwrap_or_default();
-                    let seq_now = self.chain.lock().unwrap().as_ref().map(|c| c.seq()).unwrap_or(0);
+                    let head = lock_ok(&self.chain).as_ref().map(|c| c.chain_head().to_string()).unwrap_or_default();
+                    let seq_now = lock_ok(&self.chain).as_ref().map(|c| c.seq()).unwrap_or(0);
                     let anchor_subject = format!("{}.anchor", subj);
-                    let bridge = self.nats_sink.lock().unwrap();
+                    let bridge = lock_ok(&self.nats_sink);
                     if let Some(b) = bridge.as_ref() { b.publish_anchor(&anchor_subject, &head, seq_now); }
                 }
             }
@@ -579,7 +597,7 @@ impl AuditEngine {
     pub fn conn_open(&self, conn_id: &str, token: &str, authn_result: &str, reason_in: &str) {
         let fp = crate::chain::sha256_hex(token.as_bytes())[..8].to_string();
         let ts = now_ms();
-        let principal = self.config.lock().unwrap().principal.clone();
+        let principal = lock_ok(&self.config).principal.clone();
 
         // JWT claims decode (sub / azp / exp) — unverified echo, r13 C06/C07
         let mut sub: Option<String> = None;
@@ -642,19 +660,19 @@ impl AuditEngine {
             })
         });
         if written {
-            *self.conn_counter.lock().unwrap() += 1;
+            *lock_ok(&self.conn_counter) += 1;
             // C-series anchor: %100 of conn records, on <subject>.conn.anchor
-            let should = { let mut ac = self.conn_anchor_counter.lock().unwrap(); *ac += 1; *ac % 100 == 0 };
+            let should = { let mut ac = lock_ok(&self.conn_anchor_counter); *ac += 1; *ac % 100 == 0 };
             if should {
                 let (mode, subj) = {
-                    let cfg = self.config.lock().unwrap();
+                    let cfg = lock_ok(&self.config);
                     (cfg.mode.clone(), cfg.nats_subject.clone())
                 };
                 if mode == AuditMode::Nats || mode == AuditMode::Both {
-                    let head = self.conn_chain.lock().unwrap().as_ref().map(|c| c.chain_head().to_string()).unwrap_or_default();
-                    let seq_now = self.conn_chain.lock().unwrap().as_ref().map(|c| c.seq()).unwrap_or(0);
+                    let head = lock_ok(&self.conn_chain).as_ref().map(|c| c.chain_head().to_string()).unwrap_or_default();
+                    let seq_now = lock_ok(&self.conn_chain).as_ref().map(|c| c.seq()).unwrap_or(0);
                     let anchor_subject = format!("{}.conn.anchor", subj);
-                    let bridge = self.nats_sink.lock().unwrap();
+                    let bridge = lock_ok(&self.nats_sink);
                     if let Some(b) = bridge.as_ref() { b.publish_anchor(&anchor_subject, &head, seq_now); }
                 }
             }
@@ -669,7 +687,7 @@ impl AuditEngine {
             serde_json::json!({
                 "seq": seq, "schema_ver": 6, "ts_ms": ts,
                 "record_type": "STMT", "prev_hash": prev, "entry_hmac": hmac,
-                "principal": self.config.lock().unwrap().principal,
+                "principal": lock_ok(&self.config).principal,
                 "verdict": "PASS", "query_sha256": qs,
                 "query_len": query.len(), "query": qstr,
                 "conn_id": conn_id,
@@ -679,42 +697,42 @@ impl AuditEngine {
 
     /// C-series retention: independent of the S-series budget.
     pub fn set_conn_retention_files(&self, count: usize) {
-        self.config.lock().unwrap().conn_retention_files = count;
-        if let Some(sk) = self.conn_sink.lock().unwrap().as_mut() { sk.set_retention_files(count); }
+        lock_ok(&self.config).conn_retention_files = count;
+        if let Some(sk) = lock_ok(&self.conn_sink).as_mut() { sk.set_retention_files(count); }
     }
     pub fn set_conn_retention_policy(&self, halt: bool) {
         let pol = if halt { RetentionPolicy::Halt } else { RetentionPolicy::Prune };
-        self.config.lock().unwrap().conn_retention_policy = pol;
-        if let Some(sk) = self.conn_sink.lock().unwrap().as_mut() { sk.set_retention_policy(pol); }
+        lock_ok(&self.config).conn_retention_policy = pol;
+        if let Some(sk) = lock_ok(&self.conn_sink).as_mut() { sk.set_retention_policy(pol); }
     }
     pub fn conn_series_records(&self) -> i64 {
-        self.conn_sink.lock().unwrap().as_ref().map(|sk| sk.existing_record_count() as i64).unwrap_or(0)
+        lock_ok(&self.conn_sink).as_ref().map(|sk| sk.existing_record_count() as i64).unwrap_or(0)
     }
     pub fn conn_file_count(&self) -> i64 {
-        self.conn_sink.lock().unwrap().as_ref().map(|sk| sk.file_count()).unwrap_or(0)
+        lock_ok(&self.conn_sink).as_ref().map(|sk| sk.file_count()).unwrap_or(0)
     }
     pub fn conn_is_halted(&self) -> bool {
-        self.conn_sink.lock().unwrap().as_ref().map(|sk| sk.is_halted()).unwrap_or(false)
+        lock_ok(&self.conn_sink).as_ref().map(|sk| sk.is_halted()).unwrap_or(false)
     }
-    pub fn conn_record_total(&self) -> i64 { *self.conn_record_count.lock().unwrap() as i64 }
-    pub fn conn_count(&self) -> i64 { *self.conn_counter.lock().unwrap() as i64 }
-    pub fn conn_reject_count(&self) -> i64 { *self.conn_reject_counter.lock().unwrap() as i64 }
+    pub fn conn_record_total(&self) -> i64 { *lock_ok(&self.conn_record_count) as i64 }
+    pub fn conn_count(&self) -> i64 { *lock_ok(&self.conn_counter) as i64 }
+    pub fn conn_reject_count(&self) -> i64 { *lock_ok(&self.conn_reject_counter) as i64 }
 
     /// Disk watermark guard threshold (0 = disabled)
     pub fn set_disk_free_pct(&self, pct: i64) {
         let val = if pct == 0 { None } else { Some(pct) };
-        *self.disk_free_pct.lock().unwrap() = val;
+        *lock_ok(&self.disk_free_pct) = val;
         // Propagate to the local sink (rotate() checks this field);
         // disabling the guard also releases a disk-guard halt
         {
-            let mut sink_g = self.sink.lock().unwrap();
+            let mut sink_g = lock_ok(&self.sink);
             if let Some(s) = sink_g.as_mut() {
                 s.set_disk_free_pct(val);
                 if val.is_none() { s.set_disk_guard_released(); }
             }
         }
         {
-            let mut sink_g = self.conn_sink.lock().unwrap();
+            let mut sink_g = lock_ok(&self.conn_sink);
             if let Some(s) = sink_g.as_mut() {
                 s.set_disk_free_pct(val);
                 if val.is_none() { s.set_disk_guard_released(); }
@@ -725,7 +743,7 @@ impl AuditEngine {
     /// Check free disk space percentage on the audit dir
     pub fn get_disk_free_pct(&self) -> Option<u64> {
         let dir = {
-            let sink_g = self.sink.lock().unwrap();
+            let sink_g = lock_ok(&self.sink);
             sink_g.as_ref().map(|s| s.dir().to_path_buf())?
         };
         disk_free_percent(&dir)
@@ -739,7 +757,7 @@ impl AuditEngine {
         let et = event_type.to_string();
         let dt = detail.to_string();
         let ds_ref = ds.clone();
-        let principal = self.config.lock().unwrap().principal.clone();
+        let principal = lock_ok(&self.config).principal.clone();
         let _ = self.emit_atomic(ts, "SYS", "INFO", &ds_ref, move |seq, prev, hmac| {
             serde_json::json!({
                 "seq": seq, "schema_ver": 6, "ts_ms": ts,
@@ -750,12 +768,16 @@ impl AuditEngine {
         });
     }
 
-    pub fn conn_reject(&self) { *self.conn_reject_counter.lock().unwrap() += 1; }
+    pub fn conn_reject(&self) { *lock_ok(&self.conn_reject_counter) += 1; }
 }
 
 pub fn consumer_loop(rx: Receiver<CaptureMsg>, engine: &AuditEngine) {
     for msg in rx {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { engine.process_message(msg); }));
+        // Contained, but the locks the panic held are now poisoned: count it
+        // so it is visible (health `panics`).
+        if let Err(_) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { engine.process_message(msg); })) {
+            crate::ffi_guard::record_panic("consumer thread");
+        }
     }
     engine.flush(0);
 }

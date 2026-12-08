@@ -80,12 +80,18 @@ SET allow_unsigned_extensions=true;
 LOAD '/path/to/sql_audit.duckdb_extension';
 -- STRICT parser mode + quack hook takeover happen automatically at LOAD.
 
-SELECT * FROM sql_audit_health();   -- counters per series, hook state
+SELECT * FROM sql_audit_health();   -- counters per series, hook state, panics
 SELECT * FROM sql_audit_verify();   -- per-chain check: s_ok/s_first_bad/
                                     -- s_total/s_head/s_window_start and
                                     -- the c_* twins for the CONN chain
 SELECT sql_audit_rehook();          -- manual hook recovery
 ```
+
+**Panic boundary.** Every Rust entry point is guarded: a panic inside the
+extension is counted in `sql_audit_health().panics` (and logged to stderr)
+instead of terminating DuckDB. Log writes never panic when stderr cannot be
+written, and a panic that happens while an internal lock is held is recovered
+from — the engine keeps recording; `panics` is the signal that it happened.
 
 ### Settings
 
@@ -161,6 +167,24 @@ per-series tail loss (records on disk above the highest received seq).
   independent verification (incl. MV-10 C-series split).
 - `tests/p4_integration.py` — 26 cases + 7 documented skips against a
   real Keycloak realm (requires the realm container).
+- `tests/ffi_panic_e2e.py` — 11 end-to-end scenarios for the panic boundary
+  (no NATS/ACL needed): disk-guard warning and `SET sql_audit_path` with the
+  stderr reader closed (the process used to abort with `0xC0000409`),
+  capture-path panic counting, a held-lock panic in the consumer thread
+  followed by recovery, and path edge values. Needs a built extension and the
+  DuckDB CLI: `python -I tests/ffi_panic_e2e.py --ext <sql_audit.duckdb_extension> --shell <duckdb> --out <new dir>`.
+- `test/sql/sql_audit.test` — offline sqllogictest smoke (12 assertions, no
+  env needed).
+- `test/sql/sql_audit_panic_isolation.test` — env-gated
+  (`require-env SQL_AUDIT_INJECT_PANIC_LOCKED=1`, skipped otherwise): a
+  one-shot hook makes the consumer thread panic while holding the chain and
+  sink locks; the file asserts the panic is counted once and the engine keeps
+  recording. Run it in its own unittest process.
+
+Test hooks (env-gated, fire at most once per process, tests only):
+`SQL_AUDIT_INJECT_PANIC` panics on the capture path;
+`SQL_AUDIT_INJECT_PANIC_LOCKED` panics in the consumer thread under the
+chain + sink locks.
 
 ## Known boundaries (documented, by design)
 

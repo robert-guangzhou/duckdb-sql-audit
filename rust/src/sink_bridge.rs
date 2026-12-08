@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::ffi_guard::lock_ok;
+
 // C++ bridge FFI (implemented in sql_audit_bridge.cpp). One subject per
 // call; payloads are length-explicit hex strings rebuilt via unhex().
 // Under `cargo test` the C++ side is absent, so local stubs link instead —
@@ -97,13 +99,13 @@ impl BridgeSink {
     /// State machine entry: publish a batch (interface matches old NatsSink).
     /// Returns number successfully published (0 = all went to local fallback).
     pub fn publish_batch(&self, subjects: &[String], payloads: &[String]) -> usize {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_ok(&self.state);
         match &mut *state {
             BridgeState::Connected => {
                 match self.publish_all(subjects, payloads) {
                     Ok(count) => count,
                     Err(e) => {
-                        eprintln!("sql_audit: NATS degraded ({}), falling back to local", e);
+                        crate::warnln!("sql_audit: NATS degraded ({}), falling back to local", e);
                         self.errors.fetch_add(1, Ordering::SeqCst);
                         *state = BridgeState::Degraded {
                             since: Instant::now(),
@@ -121,8 +123,8 @@ impl BridgeSink {
                     *last_retry = Instant::now();
                     drop(state); // release lock before retry
                     if self.try_recover() {
-                        eprintln!("sql_audit: NATS bridge recovered");
-                        *self.state.lock().unwrap() = BridgeState::Connected;
+                        crate::warnln!("sql_audit: NATS bridge recovered");
+                        *lock_ok(&self.state) = BridgeState::Connected;
                     }
                 }
                 0 // degraded: local fallback
@@ -144,7 +146,7 @@ impl BridgeSink {
                     Some(f) => f,
                     None => {
                         self.errors.fetch_add(1, Ordering::SeqCst);
-                        eprintln!(
+                        crate::warnln!(
                             "sql_audit NATS: payload {} bytes needs > {} segments, skipping record",
                             payload.len(), SEG_MAX_FRAMES
                         );
@@ -267,7 +269,7 @@ impl BridgeSink {
     }
 
     pub fn is_connected(&self) -> bool {
-        matches!(&*self.state.lock().unwrap(), BridgeState::Connected)
+        matches!(&*lock_ok(&self.state), BridgeState::Connected)
     }
 
     pub fn get_published(&self) -> i64 {
@@ -279,7 +281,7 @@ impl BridgeSink {
     }
 
     pub fn get_degraded_fallback_count(&self) -> u64 {
-        match &*self.state.lock().unwrap() {
+        match &*lock_ok(&self.state) {
             BridgeState::Degraded { local_fallback_count, .. } => *local_fallback_count,
             BridgeState::Connected => 0,
         }

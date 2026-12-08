@@ -293,7 +293,7 @@ impl LocalSink {
             if let Some(free_pct) = disk_free_percent_dir(&self.dir) {
                 if (free_pct as i64) < min_pct {
                     self.halted = true;
-                    eprintln!("sql_audit: disk guard (free={}%, threshold={}%) — audit halted, SQL continues",
+                    crate::warnln!("sql_audit: disk guard (free={}%, threshold={}%) — audit halted, SQL continues",
                               free_pct, min_pct);
                     return;
                 }

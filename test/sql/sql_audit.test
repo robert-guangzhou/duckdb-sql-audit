@@ -5,6 +5,7 @@
 # audit dir is pinned explicitly below instead of relying on the default path.
 # The assertions are idempotent across re-runs (>= / set-membership, never
 # exact counters).
+# 对应 plan: plans/sql-audit-ffi-panic-boundary-fix-test-plan.md §三 | 用例: TS-01, TS-02, TS-10
 
 require sql_audit
 
@@ -30,6 +31,18 @@ query I
 SELECT captured >= 5 FROM sql_audit_health()
 ----
 1
+
+# TS-01: the FFI panic counter column exists and is zero in a clean run.
+query I
+SELECT panics FROM sql_audit_health()
+----
+0
+
+# TS-02: health is 16 columns + panics.
+query I
+SELECT count(*) = 17 FROM (DESCRIBE SELECT * FROM sql_audit_health())
+----
+true
 
 query I
 SELECT count(*) FROM mp_t

@@ -7,12 +7,14 @@ mod engine;
 mod chain;
 mod sink_local;
 mod sink_bridge;
+mod ffi_guard;
 
 pub use chain::{AuditChain, ChainKey};
 pub use engine::{AuditEngine, EngineConfig};
 pub use sink_local::{LocalSink, SinkConfig, RetentionPolicy};
 pub use sink_bridge::BridgeSink;
 
+use crate::ffi_guard::{guarded, PANICS};
 use std::sync::atomic::{AtomicI64, AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread;
@@ -33,34 +35,42 @@ static ENGINE: OnceLock<AuditEngine> = OnceLock::new();
 const QUEUE_CAPACITY: usize = 8192;
 static CHANNEL: OnceLock<(Sender<engine::CaptureMsg>, Receiver<engine::CaptureMsg>)> = OnceLock::new();
 
+// Every extern "C" entry below runs through `guarded`: a panic is counted
+// (sql_audit_get_panics), logged and returned as the entry's default value
+// instead of unwinding into DuckDB. Each default is what that entry already
+// means by "engine not ready".
 #[no_mangle]
 pub extern "C" fn sql_audit_init() -> i32 {
-    if INITIALIZED.load(Ordering::SeqCst) { return 0; }
-    let (tx, rx) = bounded(QUEUE_CAPACITY);
-    let _ = CHANNEL.set((tx, rx));
-    let engine = match AuditEngine::new(EngineConfig::default()) {
-        Ok(e) => e, Err(_) => return -1,
-    };
-    let _ = ENGINE.set(engine);
-    let recv = CHANNEL.get().map(|(_, rx)| rx.clone()).unwrap();
-    let eng = ENGINE.get().map(|e| e.clone_handle()).unwrap();
-    thread::spawn(move || { engine::consumer_loop(recv, &eng); });
-    INITIALIZED.store(true, Ordering::SeqCst);
-    0
+    guarded(-1, "sql_audit_init", || {
+        if INITIALIZED.load(Ordering::SeqCst) { return 0; }
+        let (tx, rx) = bounded(QUEUE_CAPACITY);
+        let _ = CHANNEL.set((tx, rx));
+        let engine = match AuditEngine::new(EngineConfig::default()) {
+            Ok(e) => e, Err(_) => return -1,
+        };
+        let _ = ENGINE.set(engine);
+        let recv = CHANNEL.get().map(|(_, rx)| rx.clone()).unwrap();
+        let eng = ENGINE.get().map(|e| e.clone_handle()).unwrap();
+        thread::spawn(move || { engine::consumer_loop(recv, &eng); });
+        INITIALIZED.store(true, Ordering::SeqCst);
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_shutdown() {
-    if !INITIALIZED.load(Ordering::SeqCst) { return; }
-    INITIALIZED.store(false, Ordering::SeqCst);
+    guarded((), "sql_audit_shutdown", || {
+        if !INITIALIZED.load(Ordering::SeqCst) { return; }
+        INITIALIZED.store(false, Ordering::SeqCst);
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_capture(query_data: *const u8, query_len: i64) -> SqlAuditVerdict {
-    let result = std::panic::catch_unwind(|| {
-        if !INITIALIZED.load(Ordering::SeqCst) { return; }
+    guarded(SqlAuditVerdict::Degraded, "sql_audit_capture", || {
+        if !INITIALIZED.load(Ordering::SeqCst) { return SqlAuditVerdict::Pass; }
         // Test hook (acceptance 5: panic containment): env-gated, panics
-        // INSIDE the catch_unwind so the C boundary is never crossed.
+        // INSIDE the guard so the C boundary is never crossed.
         if std::env::var("SQL_AUDIT_INJECT_PANIC").as_deref() == Ok("1") {
             panic!("injected: capture path");
         }
@@ -74,155 +84,199 @@ pub extern "C" fn sql_audit_capture(query_data: *const u8, query_len: i64) -> Sq
                 }
             }
         }
-    });
-    match result { Ok(()) => SqlAuditVerdict::Pass, Err(_) => SqlAuditVerdict::Degraded }
+        SqlAuditVerdict::Pass
+    })
 }
 
 #[no_mangle]
-pub extern "C" fn sql_audit_get_captured() -> i64 { CAPTURED.load(Ordering::SeqCst) }
+pub extern "C" fn sql_audit_get_captured() -> i64 {
+    guarded(0, "sql_audit_get_captured", || CAPTURED.load(Ordering::SeqCst))
+}
 #[no_mangle]
-pub extern "C" fn sql_audit_get_dropped() -> i64 { DROPPED.load(Ordering::SeqCst) }
+pub extern "C" fn sql_audit_get_dropped() -> i64 {
+    guarded(0, "sql_audit_get_dropped", || DROPPED.load(Ordering::SeqCst))
+}
 #[no_mangle]
 pub extern "C" fn sql_audit_get_pending() -> i64 {
-    CHANNEL.get().map(|(_, rx)| rx.len() as i64).unwrap_or(0)
+    guarded(0, "sql_audit_get_pending", || {
+        CHANNEL.get().map(|(_, rx)| rx.len() as i64).unwrap_or(0)
+    })
 }
 #[no_mangle]
 pub extern "C" fn sql_audit_flush(timeout_ms: i64) -> i32 {
-    // L7: honor the timeout — drain the capture queue (10ms polling) until
-    // empty or deadline, then sync the sink.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
-    while std::time::Instant::now() < deadline {
-        let pending = CHANNEL.get().map(|(_, rx)| rx.len() as i64).unwrap_or(0);
-        if pending == 0 { break; }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    if let Some(eng) = ENGINE.get() { eng.flush(timeout_ms) } else { 0 }
+    guarded(-1, "sql_audit_flush", || {
+        // L7: honor the timeout — drain the capture queue (10ms polling) until
+        // empty or deadline, then sync the sink.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+        while std::time::Instant::now() < deadline {
+            let pending = CHANNEL.get().map(|(_, rx)| rx.len() as i64).unwrap_or(0);
+            if pending == 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(eng) = ENGINE.get() { eng.flush(timeout_ms) } else { 0 }
+    })
 }
 #[no_mangle]
 pub extern "C" fn sql_audit_set_path(path: *const u8, path_len: i64) -> i32 {
-    let path_str = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(path, path_len as usize))
-    };
-    if let Some(eng) = ENGINE.get() { eng.set_output_dir(path_str) } else { -1 }
+    guarded(-1, "sql_audit_set_path", || {
+        let path_str = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(path, path_len as usize))
+        };
+        if let Some(eng) = ENGINE.get() { eng.set_output_dir(path_str) } else { -1 }
+    })
 }
 
 // Phase 2b config
 #[no_mangle]
 pub extern "C" fn sql_audit_set_max_file_mb(mb: i64) -> i32 {
-    if let Some(eng) = ENGINE.get() { eng.set_max_file_mb(mb as u64); 0 } else { -1 }
+    guarded(-1, "sql_audit_set_max_file_mb", || {
+        if let Some(eng) = ENGINE.get() { eng.set_max_file_mb(mb as u64); 0 } else { -1 }
+    })
 }
 #[no_mangle]
 pub extern "C" fn sql_audit_set_retention_files(count: i64) -> i32 {
-    if let Some(eng) = ENGINE.get() { eng.set_retention_files(count as usize); 0 } else { -1 }
+    guarded(-1, "sql_audit_set_retention_files", || {
+        if let Some(eng) = ENGINE.get() { eng.set_retention_files(count as usize); 0 } else { -1 }
+    })
 }
 #[no_mangle]
 pub extern "C" fn sql_audit_set_retention_policy(halt: i32) -> i32 {
-    if let Some(eng) = ENGINE.get() {
-        let policy = if halt != 0 { RetentionPolicy::Halt } else { RetentionPolicy::Prune };
-        eng.set_retention_policy(policy); 0
-    } else { -1 }
+    guarded(-1, "sql_audit_set_retention_policy", || {
+        if let Some(eng) = ENGINE.get() {
+            let policy = if halt != 0 { RetentionPolicy::Halt } else { RetentionPolicy::Prune };
+            eng.set_retention_policy(policy); 0
+        } else { -1 }
+    })
 }
 
 // v2.0: NATS config (bridge mode — no direct URL, use nats_rw secret)
 #[no_mangle]
 pub extern "C" fn sql_audit_set_nats_subject(subject: *const u8, subject_len: i64) -> i32 {
-    let subj_str = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(subject, subject_len as usize))
-    };
-    if let Some(eng) = ENGINE.get() { eng.set_nats_subject(subj_str); 0 } else { -1 }
+    guarded(-1, "sql_audit_set_nats_subject", || {
+        let subj_str = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(subject, subject_len as usize))
+        };
+        if let Some(eng) = ENGINE.get() { eng.set_nats_subject(subj_str); 0 } else { -1 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_set_mode(mode: *const u8, mode_len: i64) -> i32 {
-    let mode_str = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(mode, mode_len as usize))
-    };
-    if let Some(eng) = ENGINE.get() { eng.set_mode(mode_str); 0 } else { -1 }
+    guarded(-1, "sql_audit_set_mode", || {
+        let mode_str = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(mode, mode_len as usize))
+        };
+        if let Some(eng) = ENGINE.get() { eng.set_mode(mode_str); 0 } else { -1 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_nats_published() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.nats_published() } else { 0 }
+    guarded(0, "sql_audit_get_nats_published", || {
+        if let Some(eng) = ENGINE.get() { eng.nats_published() } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_nats_errors() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.nats_errors() } else { 0 }
+    guarded(0, "sql_audit_get_nats_errors", || {
+        if let Some(eng) = ENGINE.get() { eng.nats_errors() } else { 0 }
+    })
 }
 
 // Verify + misc
 #[no_mangle]
 pub extern "C" fn sql_audit_verify(out_head: *mut u8, head_len: i64,
                                    window_start: *mut i64, disk_total: *mut i64) -> i64 {
-    if let Some(eng) = ENGINE.get() {
-        let head_buf = if !out_head.is_null() && head_len > 0 {
-            Some(unsafe { std::slice::from_raw_parts_mut(out_head, head_len as usize) })
-        } else { None };
-        let ws = if !window_start.is_null() {
-            Some(unsafe { &mut *window_start })
-        } else { None };
-        let dt = if !disk_total.is_null() {
-            Some(unsafe { &mut *disk_total })
-        } else { None };
-        eng.verify_chain(head_buf, ws, dt)
-    } else { -2 }
+    guarded(-2, "sql_audit_verify", || {
+        if let Some(eng) = ENGINE.get() {
+            let head_buf = if !out_head.is_null() && head_len > 0 {
+                Some(unsafe { std::slice::from_raw_parts_mut(out_head, head_len as usize) })
+            } else { None };
+            let ws = if !window_start.is_null() {
+                Some(unsafe { &mut *window_start })
+            } else { None };
+            let dt = if !disk_total.is_null() {
+                Some(unsafe { &mut *disk_total })
+            } else { None };
+            eng.verify_chain(head_buf, ws, dt)
+        } else { -2 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_verify_conn(out_head: *mut u8, head_len: i64,
                                         window_start: *mut i64, disk_total: *mut i64) -> i64 {
-    if let Some(eng) = ENGINE.get() {
-        let head_buf = if !out_head.is_null() && head_len > 0 {
-            Some(unsafe { std::slice::from_raw_parts_mut(out_head, head_len as usize) })
-        } else { None };
-        let ws = if !window_start.is_null() { Some(unsafe { &mut *window_start }) } else { None };
-        let dt = if !disk_total.is_null() { Some(unsafe { &mut *disk_total }) } else { None };
-        eng.verify_chain_conn(head_buf, ws, dt)
-    } else { -2 }
+    guarded(-2, "sql_audit_verify_conn", || {
+        if let Some(eng) = ENGINE.get() {
+            let head_buf = if !out_head.is_null() && head_len > 0 {
+                Some(unsafe { std::slice::from_raw_parts_mut(out_head, head_len as usize) })
+            } else { None };
+            let ws = if !window_start.is_null() { Some(unsafe { &mut *window_start }) } else { None };
+            let dt = if !disk_total.is_null() { Some(unsafe { &mut *disk_total }) } else { None };
+            eng.verify_chain_conn(head_buf, ws, dt)
+        } else { -2 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_set_conn_retention_files(count: i64) {
-    if count >= 0 {
-        if let Some(eng) = ENGINE.get() { eng.set_conn_retention_files(count as usize); }
-    }
+    guarded((), "sql_audit_set_conn_retention_files", || {
+        if count >= 0 {
+            if let Some(eng) = ENGINE.get() { eng.set_conn_retention_files(count as usize); }
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_set_conn_retention_policy(halt: i32) {
-    if let Some(eng) = ENGINE.get() { eng.set_conn_retention_policy(halt != 0); }
+    guarded((), "sql_audit_set_conn_retention_policy", || {
+        if let Some(eng) = ENGINE.get() { eng.set_conn_retention_policy(halt != 0); }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_record_count() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.record_count() } else { 0 }
+    guarded(0, "sql_audit_get_record_count", || {
+        if let Some(eng) = ENGINE.get() { eng.record_count() } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_conn_series_records() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.conn_series_records() } else { 0 }
+    guarded(0, "sql_audit_get_conn_series_records", || {
+        if let Some(eng) = ENGINE.get() { eng.conn_series_records() } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_conn_file_count() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.conn_file_count() } else { 0 }
+    guarded(0, "sql_audit_get_conn_file_count", || {
+        if let Some(eng) = ENGINE.get() { eng.conn_file_count() } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_conn_halted() -> i32 {
-    if let Some(eng) = ENGINE.get() { if eng.conn_is_halted() { 1 } else { 0 } } else { 0 }
+    guarded(0, "sql_audit_get_conn_halted", || {
+        if let Some(eng) = ENGINE.get() { if eng.conn_is_halted() { 1 } else { 0 } } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_file_count() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.file_count() } else { 0 }
+    guarded(0, "sql_audit_get_file_count", || {
+        if let Some(eng) = ENGINE.get() { eng.file_count() } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_halted() -> i32 {
-    if let Some(eng) = ENGINE.get() {
-        if eng.is_halted() { 1 } else { 0 }
-    } else { 0 }
+    guarded(0, "sql_audit_get_halted", || {
+        if let Some(eng) = ENGINE.get() {
+            if eng.is_halted() { 1 } else { 0 }
+        } else { 0 }
+    })
 }
 
 // Phase 4: Connection records + quack attribution (+ C04 reason, r28)
@@ -231,7 +285,7 @@ pub extern "C" fn sql_audit_conn_open(conn_id: *const u8, conn_len: i64,
                                          token: *const u8, token_len: i64,
                                          authn_result: *const u8, result_len: i64,
                                          reason: *const u8, reason_len: i64) -> i32 {
-    let result = std::panic::catch_unwind(|| {
+    guarded(-1, "sql_audit_conn_open", || {
         if let Some(eng) = ENGINE.get() {
             let cid = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(conn_id, conn_len as usize)) };
             let tok = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(token, token_len as usize)) };
@@ -239,100 +293,119 @@ pub extern "C" fn sql_audit_conn_open(conn_id: *const u8, conn_len: i64,
             let rsn = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(reason, reason_len as usize)) };
             eng.conn_open(cid, tok, res, rsn);
         }
-    });
-    match result { Ok(()) => 0, Err(_) => -1 }
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_capture_stmt(conn_id: *const u8, conn_len: i64,
                                             query: *const u8, query_len: i64) -> i32 {
-    let result = std::panic::catch_unwind(|| {
+    guarded(-1, "sql_audit_capture_stmt", || {
         if let Some(eng) = ENGINE.get() {
             let cid = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(conn_id, conn_len as usize)) };
             let q = unsafe { std::slice::from_raw_parts(query, query_len as usize) };
             eng.capture_with_conn(cid, q);
         }
-    });
-    match result { Ok(()) => 0, Err(_) => -1 }
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_conn_count() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.conn_count() } else { 0 }
+    guarded(0, "sql_audit_get_conn_count", || {
+        if let Some(eng) = ENGINE.get() { eng.conn_count() } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_conn_reject_count() -> i64 {
-    if let Some(eng) = ENGINE.get() { eng.conn_reject_count() } else { 0 }
+    guarded(0, "sql_audit_get_conn_reject_count", || {
+        if let Some(eng) = ENGINE.get() { eng.conn_reject_count() } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_get_hook_state() -> i32 {
-    // Honest minimal state from the Rust side: engine up or not.
-    // Richer 3-state (strict_ok/registered/hooked) is computed in C++
-    // where the STRICT SetOption result and override invocations live.
-    if INITIALIZED.load(Ordering::SeqCst) { 1 } else { 0 }
+    guarded(0, "sql_audit_get_hook_state", || {
+        // Honest minimal state from the Rust side: engine up or not.
+        // Richer 3-state (strict_ok/registered/hooked) is computed in C++
+        // where the STRICT SetOption result and override invocations live.
+        if INITIALIZED.load(Ordering::SeqCst) { 1 } else { 0 }
+    })
 }
 
 // P4-3: auto-rechain support
 #[no_mangle]
 pub extern "C" fn sql_audit_sys_event(event_type: *const u8, type_len: i64,
                                       detail: *const u8, detail_len: i64) -> i32 {
-    let result = std::panic::catch_unwind(|| {
+    guarded(-1, "sql_audit_sys_event", || {
         if let Some(eng) = ENGINE.get() {
             let et = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(event_type, type_len as usize)) };
             let dt = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(detail, detail_len as usize)) };
             eng.sys_event(et, dt);
         }
-    });
-    match result { Ok(()) => 0, Err(_) => -1 }
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_conn_reject_add() -> i32 {
-    if let Some(eng) = ENGINE.get() { eng.conn_reject(); 0 } else { -1 }
+    guarded(-1, "sql_audit_conn_reject_add", || {
+        if let Some(eng) = ENGINE.get() { eng.conn_reject(); 0 } else { -1 }
+    })
 }
 
 // LOW-fix batch (r24)
 #[no_mangle]
 pub extern "C" fn sql_audit_set_key_file(path: *const u8, path_len: i64) -> i32 {
-    let result = std::panic::catch_unwind(|| {
+    guarded(-1, "sql_audit_set_key_file", || {
         let p = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(path, path_len as usize)) };
         if let Some(eng) = ENGINE.get() { eng.set_key_file(p) } else { -1 }
-    });
-    match result { Ok(r) => r, Err(_) => -1 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_set_nats_confirm(on: i32) -> i32 {
-    if let Some(eng) = ENGINE.get() { eng.set_nats_confirm(on != 0); 0 } else { -1 }
+    guarded(-1, "sql_audit_set_nats_confirm", || {
+        if let Some(eng) = ENGINE.get() { eng.set_nats_confirm(on != 0); 0 } else { -1 }
+    })
 }
 
 // v2.0: bridge secret name (replaces six-param auth)
 #[no_mangle]
 pub extern "C" fn sql_audit_set_nats_secret_bridge(secret_name: *const u8, name_len: i64) -> i32 {
-    let result = std::panic::catch_unwind(|| {
+    guarded(-1, "sql_audit_set_nats_secret_bridge", || {
         let sn = unsafe {
             if secret_name.is_null() || name_len == 0 { String::new() }
             else { std::str::from_utf8_unchecked(std::slice::from_raw_parts(secret_name, name_len as usize)).to_string() }
         };
         if let Some(eng) = ENGINE.get() { eng.set_nats_secret_bridge(&sn) } else { -1 }
-    });
-    match result { Ok(r) => r, Err(_) => -1 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sql_audit_set_disk_free_pct(pct: i64) -> i32 {
-    if let Some(eng) = ENGINE.get() { eng.set_disk_free_pct(pct); 0 } else { -1 }
+    guarded(-1, "sql_audit_set_disk_free_pct", || {
+        if let Some(eng) = ENGINE.get() { eng.set_disk_free_pct(pct); 0 } else { -1 }
+    })
 }
 
 /// Check disk free space on the audit dir (returns pct free, or -1 on error)
 #[no_mangle]
 pub extern "C" fn sql_audit_get_disk_free_pct() -> i64 {
-    if let Some(eng) = ENGINE.get() {
-        match eng.get_disk_free_pct() {
-            Some(p) => p as i64,
-            None => -1,
-        }
-    } else { -1 }
+    guarded(-1, "sql_audit_get_disk_free_pct", || {
+        if let Some(eng) = ENGINE.get() {
+            match eng.get_disk_free_pct() {
+                Some(p) => p as i64,
+                None => -1,
+            }
+        } else { -1 }
+    })
+}
+
+/// Panics contained at the FFI boundary or in the consumer thread since load
+/// (0 in a healthy process); exposed as the `panics` column of sql_audit_health().
+#[no_mangle]
+pub extern "C" fn sql_audit_get_panics() -> i64 {
+    guarded(PANICS.load(Ordering::SeqCst), "sql_audit_get_panics", || PANICS.load(Ordering::SeqCst))
 }

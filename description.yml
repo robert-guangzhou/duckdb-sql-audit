@@ -1,7 +1,7 @@
 extension:
   name: sql_audit
   description: "Full-statement SQL auditing with tamper-evident hash chains: STMT/SYS and CONN records in two independently-retained series (audit-*.jsonl + <subject>, conn-*.jsonl + <subject>.conn), local rotating JSONL and/or NATS publishing via the nats_rw extension, client attribution via quack hook takeover with faithful delegation and auto-rechain"
-  version: 2.1.1
+  version: 2.1.2
   language: C++
   build: cmake
   license: BSL 1.1
@@ -24,7 +24,7 @@ docs:
     SELECT 42;
 
     SELECT * FROM sql_audit_health();
-    -- captured | dropped | pending | records | files | halted | nats_pub | nats_err | conns | conn_rejects | hook_state | authn_delegate | authz_delegate | c_records | c_files | c_halted
+    -- captured | dropped | pending | records | files | halted | nats_pub | nats_err | conns | conn_rejects | hook_state | authn_delegate | authz_delegate | c_records | c_files | c_halted | panics
 
     SELECT * FROM sql_audit_verify();
     -- ok | first_bad_seq | total_records | chain_head | window_start_seq

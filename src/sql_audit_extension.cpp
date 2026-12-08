@@ -330,7 +330,7 @@ static void AuthzChainFunction(DataChunk &args, ExpressionState &state, Vector &
     result.SetValue(0, out);
 }
 
-// === Health Table Function (now 11 columns) ===
+// === Health Table Function (17 columns) ===
 struct HealthState : GlobalTableFunctionState { bool done = false; };
 static unique_ptr<FunctionData> HealthBind(ClientContext &, TableFunctionBindInput &,
                                             vector<LogicalType> &types, vector<Identifier> &names) {
@@ -351,6 +351,8 @@ static unique_ptr<FunctionData> HealthBind(ClientContext &, TableFunctionBindInp
     names.push_back("c_records");    types.push_back(LogicalType::BIGINT);
     names.push_back("c_files");      types.push_back(LogicalType::BIGINT);
     names.push_back("c_halted");     types.push_back(LogicalType::BOOLEAN);
+    // panics: FFI / consumer-thread panics contained since load (v2.1.2)
+    names.push_back("panics");       types.push_back(LogicalType::BIGINT);
     return nullptr;
 }
 static unique_ptr<GlobalTableFunctionState> HealthInit(ClientContext &, TableFunctionInitInput &) {
@@ -398,6 +400,7 @@ static void HealthFn(ClientContext &ctx, TableFunctionInput &data, DataChunk &ou
     output.SetValue(13, 0, Value::BIGINT(sql_audit_get_conn_series_records()));
     output.SetValue(14, 0, Value::BIGINT(sql_audit_get_conn_file_count()));
     output.SetValue(15, 0, Value::BOOLEAN(sql_audit_get_conn_halted() != 0));
+    output.SetValue(16, 0, Value::BIGINT(sql_audit_get_panics()));
     st.done = true;
 }
 

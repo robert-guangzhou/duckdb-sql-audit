@@ -52,6 +52,8 @@ int32_t sql_audit_get_conn_halted(void);
 int64_t sql_audit_verify_conn(char* out_head, int64_t head_len,
                               int64_t* window_start, int64_t* disk_total);
 int64_t sql_audit_get_disk_free_pct(void);
+// Panics contained at the Rust FFI boundary / consumer thread since load
+int64_t sql_audit_get_panics(void);
 // Bridge to nats_rw extension (v2.0). Payloads are hex-encoded raw bytes
 // with explicit lengths (SEG frames contain NULs); rebuilt via unhex().
 int32_t sql_audit_bridge_publish(

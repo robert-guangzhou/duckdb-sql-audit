@@ -1,0 +1,81 @@
+# sql_audit panic-boundary isolation (env-gated: needs SQL_AUDIT_INJECT_PANIC_LOCKED=1).
+# The hook makes the consumer thread panic ONCE while holding the chain + sink
+# locks (audit finding F1, path B). Run this file in its own process: the hook
+# is one-shot per process, so sharing a process with sql_audit.test would
+# consume it there.
+# 对应 plan: plans/sql-audit-ffi-panic-boundary-fix-test-plan.md §三 | 用例: TS-03 … TS-09
+
+require sql_audit
+
+require-env SQL_AUDIT_INJECT_PANIC_LOCKED
+
+load sql_audit
+
+# TS-03: the first captured statement makes the consumer thread panic under
+# the chain + sink locks; the statements themselves are unaffected.
+statement ok
+CREATE TABLE panic_t(a INT)
+
+statement ok
+INSERT INTO panic_t VALUES (1),(2)
+
+# give the asynchronous consumer time to reach (and fail) the first record
+statement ok
+SELECT count(*) FROM range(20000000)
+
+statement ok
+SELECT count(*) FROM range(20000000)
+
+# TS-04: the panic is counted; health (an unwrapped FFI entry before the fix)
+# answers instead of aborting; the sink is not halted.
+query II
+SELECT panics, halted FROM sql_audit_health()
+----
+1	false
+
+# TS-05: verify reads through the poisoned-then-recovered locks.
+query I
+SELECT ok FROM sql_audit_verify()
+----
+true
+
+# TS-06: a path switch acquires the same two locks on the FFI thread; the
+# one-shot hook does not fire again (2 would mean a second panic).
+statement ok
+SET GLOBAL sql_audit_path='sql_audit_test_dir/lockpanic'
+
+query I
+SELECT panics FROM sql_audit_health()
+----
+1
+
+# TS-07: records keep flowing after the recovery. The baseline table keeps
+# this meaningful when the audit directory survives between runs.
+statement ok
+CREATE TABLE panic_base AS SELECT records AS b FROM sql_audit_health()
+
+statement ok
+CREATE TABLE panic_u(b INT)
+
+statement ok
+INSERT INTO panic_u VALUES (1)
+
+statement ok
+SELECT count(*) FROM range(20000000)
+
+statement ok
+SELECT count(*) FROM range(20000000)
+
+query I
+SELECT records > (SELECT b FROM panic_base) FROM sql_audit_health()
+----
+true
+
+# TS-08: the chain written through the recovered locks verifies.
+query I
+SELECT ok FROM sql_audit_verify()
+----
+true
+
+statement ok
+DROP TABLE panic_t
