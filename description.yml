@@ -5,7 +5,7 @@ extension:
   language: C++
   build: cmake
   license: BSL 1.1
-  excluded_platforms: "linux_amd64_musl;osx_amd64;osx_arm64;wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw;windows_amd64_rtools"
+  excluded_platforms: "linux_amd64_musl;linux_arm64;linux_arm64_musl;osx_amd64;osx_arm64;wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw;windows_arm64"
   requires_toolchains: rust
   maintainers:
     - robert-guangzhou
@@ -49,7 +49,10 @@ docs:
       other's chain.
 
     - **Hash chains**: each record is a link —
-      `entry_hmac = HMAC-SHA256(key, seq|ts|type|principal|verdict|hash_field|prev_hash)`.
+      `entry_hmac = HMAC-SHA256(key, canonical)`, where the canonical string
+      length-prefixes every text field (no concatenation ambiguity) and CONN
+      records bind a composite hash field (token fingerprint + sub hashes +
+      truncation flag).
       `sql_audit_verify()` walks each chain and reports the first bad seq;
       splicing (delete a record + rewire `prev_hash`) is detected because
       `prev_hash` is inside the HMAC. Each series keeps its own seq
