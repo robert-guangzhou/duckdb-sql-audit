@@ -1,0 +1,97 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Linux amd64 (vcpkg + Rust + make release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Ninja
+        run: sudo apt-get update -y -qq && sudo apt-get install -y -qq ninja-build
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11.1
+        with:
+          vcpkgGitCommitId: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
+
+      - name: Build
+        env:
+          VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+          VCPKG_TARGET_TRIPLET: x64-linux
+        run: |
+          echo "=== Environment ==="
+          cmake --version | head -1
+          rustc --version
+          ninja --version
+          echo
+          echo "=== Building (make release) ==="
+          make release 2>&1 | tee build.log
+          BUILD_EXIT=$?
+          echo "BUILD_EXIT=$BUILD_EXIT"
+          exit $BUILD_EXIT
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
+
+      # D5: unittest from the repo root, forward-slash filter. The sqllogictest
+      # layer is zero-env by design (no NATS / no external services):
+      # test/sql/sql_audit.test carries the real assertions;
+      # sql_audit_panic_isolation.test is require-env gated and skips in CI.
+      - name: Test (sqllogictests)
+        if: success()
+        run: |
+          ./build/release/test/unittest test/sql/ 2>&1 | tee test.log
+          TEST_EXIT=${PIPESTATUS[0]}
+          echo "TEST_EXIT=$TEST_EXIT"
+          # G1: exit 0 is not evidence — require real assertions, no silent skip
+          grep -Eq "[1-9][0-9]* assertions?" test.log || { echo "FATAL: no assertions ran"; exit 1; }
+          grep -q "Tests are skipped" test.log && { echo "FATAL: tests skipped"; exit 1; } || true
+          exit $TEST_EXIT
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log
+          path: test.log
+          retention-days: 7
+
+  rust:
+    name: Rust unit tests + cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo test
+        working-directory: rust
+        run: cargo test
+
+      - name: Cargo audit
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: rust

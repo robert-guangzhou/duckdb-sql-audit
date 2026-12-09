@@ -6,8 +6,6 @@ target/
 test_output/
 tmp/
 rust/target/
-duckdb/
-extension-ci-tools/
 .cache/
 src/libsql_audit.a
 src/sql_audit.lib
@@ -15,3 +13,5 @@ sql_audit_test_dir/
 __pycache__/
 .runtime/
 attic/
+duckdb.local/
+extension-ci-tools.local/

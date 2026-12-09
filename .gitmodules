@@ -1,0 +1,8 @@
+[submodule "extension-ci-tools"]
+	branch = v2.0-cyanoptera
+	path = extension-ci-tools
+	url = https://github.com/duckdb/extension-ci-tools
+[submodule "duckdb"]
+	path = duckdb
+	url = https://github.com/duckdb/duckdb
+	branch = v2.0.0
