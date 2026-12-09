@@ -33,7 +33,10 @@ static DROPPED: AtomicI64 = AtomicI64::new(0);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static ENGINE: OnceLock<AuditEngine> = OnceLock::new();
 const QUEUE_CAPACITY: usize = 8192;
-static CHANNEL: OnceLock<(Sender<engine::CaptureMsg>, Receiver<engine::CaptureMsg>)> = OnceLock::new();
+// pub(crate): the engine's verify path waits for this queue to drain before
+// reading records, so verification reflects every accepted record (CI
+// sqllogictest race, 2026-12-09).
+pub(crate) static CHANNEL: OnceLock<(Sender<engine::CaptureMsg>, Receiver<engine::CaptureMsg>)> = OnceLock::new();
 
 // Every extern "C" entry below runs through `guarded`: a panic is counted
 // (sql_audit_get_panics), logged and returned as the entry's default value

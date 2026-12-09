@@ -330,6 +330,21 @@ impl AuditEngine {
     fn verify_series(&self, prefix: &str, head_out: Option<&mut [u8]>,
                      mut window_start_out: Option<&mut i64>,
                      disk_total_out: Option<&mut i64>) -> i64 {
+        // Drain-before-read (CI sqllogictest race, 2026-12-09): records are
+        // flushed asynchronously by the consumer thread, so a verify issued
+        // right after statements used to read a torn/partial file and fail
+        // intermittently. An operator verifying a LIVE system should get a
+        // stable answer covering every ACCEPTED record — wait (bounded) for
+        // the capture queue to empty, then let the last write settle.
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let pending = crate::CHANNEL.get().map(|(_, rx)| rx.len()).unwrap_or(0);
+                if pending == 0 || std::time::Instant::now() > deadline { break; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         // Short locks only (emit_atomic holds chain→sink nested; never nest
         // them the other way here, and never read files under a lock — a
         // multi-GB verify must not stall the consumer thread).

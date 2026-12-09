@@ -54,27 +54,30 @@ jobs:
           path: build.log
           retention-days: 7
 
-      # D5: unittest from the repo root, forward-slash filter. The sqllogictest
-      # layer is zero-env by design (no NATS / no external services):
-      # test/sql/sql_audit.test carries the real assertions;
-      # sql_audit_panic_isolation.test is require-env gated and skips in CI.
+      # D5: the unittest binary takes ONE file argument with forward slashes —
+      # a directory prefix (test/sql/) matches no files and exits 0 with
+      # "No tests ran" (proven: CI run 2 + minis container repro; the same
+      # invocation shape appears in other extension CIs and runs nothing).
+      # The sqllogictest layer is zero-env by design: sql_audit.test carries
+      # the real assertions; sql_audit_panic_isolation.test is require-env
+      # gated and skips in CI (its assertions run in dedicated local runs).
       - name: Test (sqllogictests)
         if: success()
         run: |
-          ls -la build/release/test/ 2>&1 | head -10 || true
           set +e
-          ./build/release/test/unittest test/sql/ > test.log 2>&1
+          ./build/release/test/unittest test/sql/sql_audit.test > test.log 2>&1
           TEST_EXIT=$?
           set -e
-          echo "TEST_EXIT=$TEST_EXIT"
-          tail -40 test.log || true
-          # DEBUG (temp): exfiltrate diagnostics as annotations
-          i=0
-          tail -8 test.log | while IFS= read -r line; do
-            i=$((i+1))
-            echo "::error::DBG${i}:${line:0:220}"
-          done
-          exit $TEST_EXIT
+          ./build/release/test/unittest test/sql/sql_audit_panic_isolation.test >> test.log 2>&1
+          GATED_EXIT=$?
+          echo "TEST_EXIT=$TEST_EXIT GATED_EXIT=$GATED_EXIT"
+          cat test.log
+          # G1: exit 0 is not evidence — real assertions must have run
+          grep -Eq "[1-9][0-9]* assertions?" test.log || { echo "FATAL: no assertions ran"; exit 1; }
+          grep -q "No tests ran" test.log && { echo "FATAL: no tests ran"; exit 1; } || true
+          [ $TEST_EXIT -ne 0 ] && exit $TEST_EXIT
+          [ $GATED_EXIT -ne 0 ] && exit $GATED_EXIT
+          exit 0
 
       - name: Upload test log
         if: always()
